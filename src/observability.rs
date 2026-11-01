@@ -91,8 +91,10 @@ pub async fn leaderboard(
     let stamps = stamps_for(&m, ids).await?;
     Ok(Json(runtime_board(page, &stamps)?))
 }
-/// Regroup by `(backend, runtime.id, major.minor)`: a row with no attributable
-/// runtime lands in the `unattributed` bucket instead of being dropped.
+/// Subdivide every workload group by runtime. A ranking is only meaningful for
+/// the same op/shape/dtype/seed on the same board, so the workload key is kept
+/// and the runtime dimension is added on top. Rows with no attributable runtime
+/// land in the `unattributed` bucket instead of being dropped.
 fn runtime_board(
     page: LeaderboardPage,
     stamps: &BTreeMap<String, runtimes::Stamp>,
@@ -101,8 +103,10 @@ fn runtime_board(
         version: Option<String>,
         entries: Vec<Value>,
     }
-    let mut buckets = BTreeMap::<(String, String, Option<String>), Bucket>::new();
+    let mut buckets = BTreeMap::<(String, String, Option<String>), (Value, Bucket)>::new();
     for group in page.groups {
+        let workload = group.group_id.clone();
+        let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
         for entry in group.entries {
             let stamp = stamps.get(&entry.job.job_id);
             let (id, version, minor) = match stamp {
@@ -112,17 +116,23 @@ fn runtime_board(
             let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
             row["job"]["runtime"] = stamp_value(stamp);
             buckets
-                .entry((group.backend.as_str().to_string(), id, minor))
-                .or_insert_with(|| Bucket {
-                    version,
-                    entries: Vec::new(),
+                .entry((workload.clone(), id, minor))
+                .or_insert_with(|| {
+                    (
+                        template.clone(),
+                        Bucket {
+                            version,
+                            entries: Vec::new(),
+                        },
+                    )
                 })
+                .1
                 .entries
                 .push(row);
         }
     }
     let mut groups = Vec::new();
-    for ((backend, id, minor), mut bucket) in buckets {
+    for ((workload, id, minor), (mut group, mut bucket)) in buckets {
         bucket.entries.sort_by(|a, b| {
             let left = a["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
             let right = b["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
@@ -135,18 +145,19 @@ fn runtime_board(
         for (rank, row) in bucket.entries.iter_mut().enumerate() {
             row["rank"] = json!(rank + 1);
         }
-        groups.push(json!({
-            "group_id": format!("{}|{}|{}", backend, id, minor.as_deref().unwrap_or("*")),
-            "backend": backend,
-            "runtime": {"id": id, "version": bucket.version},
-            "entries": bucket.entries,
-        }));
+        group["group_id"] = json!(format!(
+            "{workload}|{id}|{}",
+            minor.as_deref().unwrap_or("*")
+        ));
+        group["runtime"] = json!({"id": id, "version": bucket.version});
+        group["entries"] = json!(bucket.entries);
+        groups.push(group);
     }
     Ok(json!({
         "generated_at": page.generated_at,
         "excluded": page.excluded,
         "group_by": "runtime",
-        "policy": "same-runtime; verified-in-run; latest-per-implementation; median-ascending",
+        "policy": "same-workload; same-runtime; verified-in-run; latest-per-implementation; median-ascending",
         "groups": groups,
     }))
 }
@@ -611,48 +622,40 @@ mod tests {
         })
     }
     #[test]
-    fn runtime_grouping_uses_backend_id_and_major_minor() {
+    fn runtime_grouping_keeps_the_workload_key_and_splits_by_runtime() {
+        let mut same_workload = ranking("w1", ranked("a", 2.0));
+        same_workload["entries"] = json!([ranked("a", 2.0), ranked("b", 3.0)]);
+        let other = ranking("w2", ranked("d", 4.0));
         let page: LeaderboardPage = serde_json::from_value(json!({
             "generated_at": 1.0,
             "excluded": 0,
             "policy": "x",
-            "groups": [
-                ranking("g1", ranked("a", 2.0)),
-                ranking("g2", ranked("b", 3.0)),
-                ranking("g3", ranked("c", 1.0)),
-            ],
+            "groups": [same_workload, other],
         }))
         .unwrap();
+        let stamp = |version: Option<&str>| runtimes::Stamp {
+            id: "spacemit-triton".into(),
+            version: version.map(str::to_string),
+        };
         let mut stamps = BTreeMap::new();
-        stamps.insert(
-            "a".into(),
-            runtimes::Stamp {
-                id: "spacemit-triton".into(),
-                version: Some("0.3.1".into()),
-            },
-        );
-        stamps.insert(
-            "b".into(),
-            runtimes::Stamp {
-                id: "spacemit-triton".into(),
-                version: Some("0.3.7".into()),
-            },
-        );
+        stamps.insert("a".into(), stamp(Some("0.3.1")));
+        stamps.insert("b".into(), stamp(Some("0.3.7")));
         let board = runtime_board(page, &stamps).unwrap();
-        println!("{}", serde_json::to_string_pretty(&board).unwrap());
         assert_eq!(board["group_by"], "runtime");
         let groups = board["groups"].as_array().unwrap();
-        assert_eq!(groups.len(), 2, "0.3.1 and 0.3.7 share major.minor");
-        assert_eq!(groups[0]["group_id"], "k3|spacemit-triton|0.3");
+        assert_eq!(groups.len(), 2, "different workloads never merge");
+        assert_eq!(groups[0]["group_id"], "w1|spacemit-triton|0.3");
         assert_eq!(groups[0]["runtime"]["version"], "0.3.1");
+        assert_eq!(groups[0]["op"], "add");
+        assert_eq!(groups[0]["shape"], json!([64, 64]));
         let entries = groups[0]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 2, "0.3.1 and 0.3.7 share major.minor");
         assert_eq!(entries[0]["job"]["job_id"], "a");
         assert_eq!(entries[0]["rank"], 1);
         assert_eq!(entries[1]["rank"], 2);
         assert_eq!(entries[0]["job"]["runtime"]["id"], "spacemit-triton");
-        assert_eq!(groups[1]["group_id"], "k3|unattributed|*");
+        assert_eq!(groups[1]["group_id"], "w2|unattributed|*");
         assert!(groups[1]["runtime"]["version"].is_null());
-        assert_eq!(groups[1]["entries"][0]["job"]["job_id"], "c");
+        assert_eq!(groups[1]["entries"][0]["job"]["job_id"], "d");
     }
 }
