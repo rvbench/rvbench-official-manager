@@ -14,7 +14,7 @@ pub async fn metrics(State(m): State<Arc<Manager>>) -> impl IntoResponse {
 pub async fn results(
     State(m): State<Arc<Manager>>,
     Query(q): Query<ResultQuery>,
-) -> Result<Json<ResultsPage>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let mut page = m.console.results(q)?;
     // /results stays a public aggregate, but private worker ids are masked so the
     // public listing never reveals someone else's fleet topology (plan W3).
@@ -27,13 +27,128 @@ pub async fn results(
             item.worker_id.clear();
         }
     }
+    let stamps = stamps_for(
+        &m,
+        page.items.iter().map(|item| item.job_id.clone()).collect(),
+    )
+    .await?;
+    // The protocol's ResultEntry has no runtime yet; the manager adds the stamp
+    // as an additive field and leaves every existing field untouched.
+    let mut page = serde_json::to_value(&page).map_err(ApiError::bad)?;
+    for item in page["items"].as_array_mut().into_iter().flatten() {
+        let stamp = item["job_id"].as_str().and_then(|id| stamps.get(id));
+        item["runtime"] = stamp_value(stamp);
+    }
     Ok(Json(page))
+}
+/// One lookup per distinct job id, taken from the durable record so the version
+/// observed by the evaluator survives the console projection.
+async fn stamps_for(
+    m: &Arc<Manager>,
+    ids: Vec<String>,
+) -> Result<BTreeMap<String, runtimes::Stamp>, ApiError> {
+    m.store
+        .tx(move |s| {
+            Ok(ids
+                .iter()
+                .filter_map(|id| s.jobs.get(id).map(|job| (id.clone(), runtimes::stamp(job))))
+                .collect())
+        })
+        .await
+}
+fn stamp_value(stamp: Option<&runtimes::Stamp>) -> Value {
+    json!({
+        "id": stamp.map(|s| s.id.clone()).unwrap_or_else(|| runtimes::UNATTRIBUTED.to_string()),
+        "version": stamp.and_then(|s| s.version.clone()),
+    })
+}
+/// `group_by` is not part of the protocol's LeaderboardQuery yet, so it is read
+/// as a separate query part instead of forking the wire type.
+#[derive(Deserialize, Default)]
+pub struct GroupBy {
+    group_by: Option<String>,
 }
 pub async fn leaderboard(
     State(m): State<Arc<Manager>>,
     Query(q): Query<LeaderboardQuery>,
-) -> Result<Json<LeaderboardPage>, ApiError> {
-    Ok(Json(m.console.leaderboard(q)?))
+    Query(group): Query<GroupBy>,
+) -> Result<Json<Value>, ApiError> {
+    // `backend` is the historical grouping and stays byte-for-byte the same.
+    let runtime_grouped = match group.group_by.as_deref().unwrap_or("backend") {
+        "backend" => false,
+        "runtime" => true,
+        other => return Err(ApiError::bad(format!("unsupported group_by: {other}"))),
+    };
+    let page = m.console.leaderboard(q)?;
+    if !runtime_grouped {
+        return Ok(Json(serde_json::to_value(&page).map_err(ApiError::bad)?));
+    }
+    let ids = page
+        .groups
+        .iter()
+        .flat_map(|group| group.entries.iter().map(|entry| entry.job.job_id.clone()))
+        .collect();
+    let stamps = stamps_for(&m, ids).await?;
+    Ok(Json(runtime_board(page, &stamps)?))
+}
+/// Regroup by `(backend, runtime.id, major.minor)`: a row with no attributable
+/// runtime lands in the `unattributed` bucket instead of being dropped.
+fn runtime_board(
+    page: LeaderboardPage,
+    stamps: &BTreeMap<String, runtimes::Stamp>,
+) -> Result<Value, ApiError> {
+    struct Bucket {
+        version: Option<String>,
+        entries: Vec<Value>,
+    }
+    let mut buckets = BTreeMap::<(String, String, Option<String>), Bucket>::new();
+    for group in page.groups {
+        for entry in group.entries {
+            let stamp = stamps.get(&entry.job.job_id);
+            let (id, version, minor) = match stamp {
+                Some(s) => (s.id.clone(), s.version.clone(), s.major_minor()),
+                None => (runtimes::UNATTRIBUTED.to_string(), None, None),
+            };
+            let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
+            row["job"]["runtime"] = stamp_value(stamp);
+            buckets
+                .entry((group.backend.as_str().to_string(), id, minor))
+                .or_insert_with(|| Bucket {
+                    version,
+                    entries: Vec::new(),
+                })
+                .entries
+                .push(row);
+        }
+    }
+    let mut groups = Vec::new();
+    for ((backend, id, minor), mut bucket) in buckets {
+        bucket.entries.sort_by(|a, b| {
+            let left = a["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
+            let right = b["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
+            left.total_cmp(&right).then(
+                a["job"]["job_id"]
+                    .as_str()
+                    .cmp(&b["job"]["job_id"].as_str()),
+            )
+        });
+        for (rank, row) in bucket.entries.iter_mut().enumerate() {
+            row["rank"] = json!(rank + 1);
+        }
+        groups.push(json!({
+            "group_id": format!("{}|{}|{}", backend, id, minor.as_deref().unwrap_or("*")),
+            "backend": backend,
+            "runtime": {"id": id, "version": bucket.version},
+            "entries": bucket.entries,
+        }));
+    }
+    Ok(json!({
+        "generated_at": page.generated_at,
+        "excluded": page.excluded,
+        "group_by": "runtime",
+        "policy": "same-runtime; verified-in-run; latest-per-implementation; median-ascending",
+        "groups": groups,
+    }))
 }
 pub async fn summary(State(m): State<Arc<Manager>>) -> Json<ObservationSummary> {
     let mut h = m.collection.read().unwrap().clone();
@@ -457,5 +572,87 @@ mod tests {
         assert_eq!(hourly[0]["timestamp"], 61.);
         assert_eq!(hourly[0]["value"], 5.);
         assert_eq!(hourly[1]["value"], 6.);
+    }
+    fn ranked(job_id: &str, median: f64) -> Value {
+        json!({
+            "job": {
+                "job_id": job_id,
+                "submitted_at": "2026-01-01T00:00:00Z",
+                "backend": "k3",
+                "kind": "performance",
+                "state": "done",
+                "op": "add",
+                "shape": [64, 64],
+                "dtype": "float32",
+                "worker_id": "w",
+                "board_id": "A",
+                "source_sha256": "a".repeat(64),
+                "compilation_status": "passed",
+                "evaluation_status": "passed",
+                "median_ms": median,
+            },
+            "rank": 1,
+        })
+    }
+    fn ranking(group_id: &str, entry: Value) -> Value {
+        json!({
+            "backend": "k3",
+            "board_id": "A",
+            "clock": "test",
+            "dtype": "float32",
+            "entries": [entry],
+            "environment_sha256": "e".repeat(64),
+            "group_id": group_id,
+            "op": "add",
+            "repetitions": 2,
+            "seed": 1,
+            "shape": [64, 64],
+            "warmup": 1,
+        })
+    }
+    #[test]
+    fn runtime_grouping_uses_backend_id_and_major_minor() {
+        let page: LeaderboardPage = serde_json::from_value(json!({
+            "generated_at": 1.0,
+            "excluded": 0,
+            "policy": "x",
+            "groups": [
+                ranking("g1", ranked("a", 2.0)),
+                ranking("g2", ranked("b", 3.0)),
+                ranking("g3", ranked("c", 1.0)),
+            ],
+        }))
+        .unwrap();
+        let mut stamps = BTreeMap::new();
+        stamps.insert(
+            "a".into(),
+            runtimes::Stamp {
+                id: "spacemit-triton".into(),
+                version: Some("0.3.1".into()),
+            },
+        );
+        stamps.insert(
+            "b".into(),
+            runtimes::Stamp {
+                id: "spacemit-triton".into(),
+                version: Some("0.3.7".into()),
+            },
+        );
+        let board = runtime_board(page, &stamps).unwrap();
+        println!("{}", serde_json::to_string_pretty(&board).unwrap());
+        assert_eq!(board["group_by"], "runtime");
+        let groups = board["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2, "0.3.1 and 0.3.7 share major.minor");
+        assert_eq!(groups[0]["group_id"], "k3|spacemit-triton|0.3");
+        assert_eq!(groups[0]["runtime"]["version"], "0.3.1");
+        let entries = groups[0]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["job"]["job_id"], "a");
+        assert_eq!(entries[0]["rank"], 1);
+        assert_eq!(entries[1]["rank"], 2);
+        assert_eq!(entries[0]["job"]["runtime"]["id"], "spacemit-triton");
+        assert_eq!(groups[1]["group_id"], "k3|unattributed|*");
+        assert!(groups[1]["runtime"]["version"].is_null());
+        assert_eq!(groups[1]["entries"][0]["job"]["job_id"], "c");
     }
 }

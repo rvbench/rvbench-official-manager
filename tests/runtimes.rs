@@ -1,0 +1,196 @@
+//! `/runtimes` catalog and result runtime stamps (plan 2026-11-02 W1 manager).
+use rvbench_manager::{Config, Manager};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+fn config(dir: &std::path::Path) -> Config {
+    Config {
+        listen: "127.0.0.1:0".into(),
+        data_dir: dir.into(),
+        victoriametrics: None,
+        auth: None,
+        worker_tokens: Vec::new(),
+    }
+}
+async fn start() -> (tempfile::TempDir, String, Arc<Manager>) {
+    let temp = tempfile::tempdir().unwrap();
+    let m = Manager::open(config(temp.path())).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let m2 = m.clone();
+    tokio::spawn(axum::serve(listener, rvbench_manager::router(m2)).into_future());
+    (temp, base, m)
+}
+fn runtime(id: &str, version: &str, source_kinds: Value, ops: Value, dtypes: Value) -> Value {
+    json!({
+        "id": id,
+        "version": version,
+        "ready": true,
+        "source_kinds": source_kinds,
+        "ops": ops,
+        "dtypes": dtypes,
+        "entry": {"abi": "python", "symbol": "candidate"},
+    })
+}
+/// A registration as raw JSON so a legacy worker can omit `runtimes`/`slots`
+/// entirely, exactly like a pre-runtime worker on the wire.
+fn worker(id: &str, runtimes: Option<Value>, slots: Option<Value>) -> Value {
+    let mut body = json!({
+        "worker_id": id,
+        "board_id": "K3-1-32G",
+        "instance_id": rvbench_protocol::id(),
+        "backend": "k3",
+        "kinds": ["correctness"],
+        "delivery": "pull",
+        "url": "http://127.0.0.1:1",
+        "capacity": 4,
+        "direct_active": 0,
+        "ready": true,
+        "environment": {"ops": ["add"], "dtypes": ["float32"]},
+        "protocol_version": "1.0.0",
+    });
+    if let Some(runtimes) = runtimes {
+        body["runtimes"] = runtimes;
+    }
+    if let Some(slots) = slots {
+        body["slots"] = slots;
+    }
+    body
+}
+#[tokio::test]
+async fn directory_merges_declarations_and_never_invents_legacy_rows() {
+    let (_temp, base, _m) = start().await;
+    let c = reqwest::Client::new();
+    let first = worker(
+        "rvbench-worker-k3-1",
+        Some(json!([
+            runtime(
+                "spacemit-triton",
+                "0.3.1",
+                json!(["python", "triton"]),
+                json!(["add"]),
+                json!(["float32", "float16"]),
+            ),
+            runtime(
+                "spacemit-ep",
+                "1.0.0",
+                json!(["c"]),
+                json!(["add"]),
+                json!(["float32"]),
+            ),
+        ])),
+        Some(json!([
+            {"context": "x100", "runtime": "spacemit-triton", "capacity": 2},
+            {"context": "x100", "runtime": "spacemit-ep", "capacity": 1},
+        ])),
+    );
+    let second = worker(
+        "rvbench-worker-k3-2",
+        Some(json!([runtime(
+            "spacemit-triton",
+            "0.3.1",
+            json!(["python"]),
+            json!(["abs"]),
+            json!(["float16"]),
+        )])),
+        Some(json!([
+            {"context": "a100", "runtime": "spacemit-triton", "capacity": 1},
+        ])),
+    );
+    let legacy = worker("rvbench-worker-k3-legacy", None, None);
+    for body in [first, second, legacy] {
+        let response = c
+            .post(format!("{base}/cluster/workers/register"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{}: {text}", body["worker_id"]);
+    }
+    let page: Value = c
+        .get(format!("{base}/runtimes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    println!("{}", serde_json::to_string_pretty(&page).unwrap());
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "legacy workers do not appear");
+    let triton = items.iter().find(|i| i["id"] == "spacemit-triton").unwrap();
+    assert_eq!(triton["versions"], json!(["0.3.1"]));
+    assert_eq!(triton["ops"], json!(["abs", "add"]));
+    assert_eq!(triton["dtypes"], json!(["float16", "float32"]));
+    assert_eq!(triton["source_kinds"], json!(["python", "triton"]));
+    assert_eq!(triton["kinds"], json!(["correctness"]));
+    assert_eq!(triton["ready"], true);
+    assert_eq!(triton["slots"], 3);
+    assert_eq!(
+        triton["workers"],
+        json!(["rvbench-worker-k3-1", "rvbench-worker-k3-2"])
+    );
+    let ep = items.iter().find(|i| i["id"] == "spacemit-ep").unwrap();
+    assert_eq!(ep["slots"], 1);
+    assert_eq!(ep["workers"], json!(["rvbench-worker-k3-1"]));
+    let one: Value = c
+        .get(format!("{base}/runtimes/spacemit-triton"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["id"], "spacemit-triton");
+    assert_eq!(one["slots"], 3);
+    let missing = c
+        .get(format!("{base}/runtimes/ruyiai-sdk"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+}
+#[tokio::test]
+async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
+    let (_temp, base, m) = start().await;
+    let c = reqwest::Client::new();
+    let request: rvbench_protocol::JobRequest =
+        serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+    let job = m.submit(request, None).await.unwrap();
+    let page: Value = c
+        .get(format!("{base}/results"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["job_id"] == job.job_id)
+        .unwrap();
+    assert_eq!(item["runtime"]["id"], "spacemit-triton");
+    assert!(
+        item["runtime"]["version"].is_null(),
+        "a derived ref never claims an observed version"
+    );
+    let board: Value = c
+        .get(format!("{base}/leaderboard?group_by=backend"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(board["groups"].is_array());
+    let bad = c
+        .get(format!("{base}/leaderboard?group_by=board"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}

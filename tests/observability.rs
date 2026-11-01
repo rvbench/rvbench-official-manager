@@ -8,8 +8,8 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
         listen: "127.0.0.1:0".into(),
         data_dir: t.path().into(),
         victoriametrics: None,
-            auth: None,
-            worker_tokens: Vec::new(),
+        auth: None,
+        worker_tokens: Vec::new(),
     })
     .await
     .unwrap();
@@ -74,7 +74,10 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
         .json()
         .await
         .unwrap();
+    // `runtime` is part of the contract now, so the row validates as returned.
     validate("ResultsPage", &rows).unwrap();
+    assert_eq!(rows["items"][0]["runtime"]["id"], "spacemit-triton");
+    assert!(rows["items"][0]["runtime"]["version"].is_null());
     assert_eq!(rows["total"], 1);
     assert_eq!(rows["items"][0]["job_id"], j.job_id);
     drop(c);
@@ -92,8 +95,8 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
         listen: "127.0.0.1:0".into(),
         data_dir: t.path().into(),
         victoriametrics: None,
-            auth: None,
-            worker_tokens: Vec::new(),
+        auth: None,
+        worker_tokens: Vec::new(),
     })
     .await
     .unwrap();

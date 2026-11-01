@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "rvbench-manager",
-    "version": "1.5.0",
-    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md."
+    "version": "1.6.0",
+    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md."
   },
   "security": [],
   "tags": [
@@ -202,6 +202,64 @@
           }
         },
         "security": []
+      }
+    },
+    "/runtimes": {
+      "get": {
+        "operationId": "listRuntimes",
+        "summary": "Runtime 目录：聚合所有已注册 worker 的 runtimes[]",
+        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。没有 runtimes[] 的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeCatalog"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
+          }
+        }
+      }
+    },
+    "/runtimes/{id}": {
+      "get": {
+        "operationId": "getRuntime",
+        "summary": "单个 runtime 的目录条目",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeCatalogEntry"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown runtime id"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
+          }
+        }
       }
     },
     "/cluster/workers/register": {
@@ -540,7 +598,7 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Success；items[] 在协议 ResultEntry 之上追加 runtime 戳 {id, version}（version 仅来自 evaluation.details.runtime，由请求推导时为 null）。",
             "content": {
               "application/json": {
                 "schema": {
@@ -636,11 +694,18 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Success",
+            "description": "Success；group_by=runtime 时返回 RuntimeLeaderboardPage。",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/LeaderboardPage"
+                  "oneOf": [
+                    {
+                      "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/LeaderboardPage"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RuntimeLeaderboardPage"
+                    }
+                  ]
                 }
               }
             }
@@ -677,6 +742,20 @@
             "schema": {
               "type": "string",
               "maxLength": 64
+            }
+          },
+          {
+            "name": "group_by",
+            "in": "query",
+            "required": false,
+            "description": "backend = 现有分组（默认，响应不变）；runtime = 按 (backend, runtime.id, major.minor) 重新分组，无法归属的结果进入 unattributed 组。",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "backend",
+                "runtime"
+              ],
+              "default": "backend"
             }
           }
         ]
@@ -3749,6 +3828,180 @@
           },
           "token": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerToken"
+          }
+        }
+      },
+      "RuntimeCatalog": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuntimeCatalogEntry"
+            },
+            "description": "按 runtime id 升序。"
+          }
+        }
+      },
+      "RuntimeCatalogEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "versions",
+          "source_kinds",
+          "ops",
+          "dtypes",
+          "kinds",
+          "ready",
+          "slots",
+          "workers"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+            },
+            "description": "去重升序。"
+          },
+          "source_kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/SourceKind"
+            },
+            "description": "并集。"
+          },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "并集。"
+          },
+          "dtypes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "并集。"
+          },
+          "kinds": {
+            "type": "array",
+            "items": {
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobKind"
+            },
+            "description": "并集；runtime 未声明 kinds 时取 worker 的 kinds。"
+          },
+          "ready": {
+            "type": "boolean",
+            "description": "至少一个 worker 声明 ready=true。"
+          },
+          "slots": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "该 id 的槽位总容量（SlotDecl.capacity 之和）。"
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "声明该 id 的 worker_id，去重升序。"
+          }
+        }
+      },
+      "RuntimeStamp": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "version"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "runtime id；无法归属时为 unattributed。"
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "结果指纹里的版本；仅由请求推导时为 null。"
+          }
+        }
+      },
+      "RuntimeLeaderboardPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generated_at",
+          "excluded",
+          "policy",
+          "group_by",
+          "groups"
+        ],
+        "properties": {
+          "generated_at": {
+            "type": "number"
+          },
+          "excluded": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "policy": {
+            "type": "string"
+          },
+          "group_by": {
+            "type": "string",
+            "enum": [
+              "runtime"
+            ]
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RuntimeLeaderboardGroup"
+            }
+          }
+        }
+      },
+      "RuntimeLeaderboardGroup": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "group_id",
+          "backend",
+          "runtime",
+          "entries"
+        ],
+        "properties": {
+          "group_id": {
+            "type": "string",
+            "description": "{backend}|{runtime.id}|{major.minor}；无版本时 major.minor 为 *。"
+          },
+          "backend": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+          },
+          "runtime": {
+            "$ref": "#/components/schemas/RuntimeStamp",
+            "description": "组身份只到 major.minor；version 取该组最先观测到的完整版本。"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RankedResult"
+            },
+            "description": "组内按 median_ms 升序重新排名；entry.job 也带 runtime 戳。"
           }
         }
       }

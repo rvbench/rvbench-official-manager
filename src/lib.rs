@@ -16,6 +16,7 @@ pub mod auth;
 #[path = "console.rs"]
 pub mod console_api;
 pub mod observability;
+pub mod runtimes;
 pub mod workers;
 use auth::Principal;
 use rvbench_protocol::console::{Console, LeaseView};
@@ -494,6 +495,31 @@ impl Manager {
             .await
     }
 }
+/// Scheduling decision stays `worker_supports_request` (it keeps the legacy
+/// fallback for pre-runtime workers); a declared stack that `admit` rejects only
+/// adds a debug line so an empty queue is explainable.
+fn supports(worker: &WorkerRegistration, request: &JobRequest) -> bool {
+    let accepted = worker_supports_request(worker, request);
+    if !accepted
+        && worker
+            .runtimes
+            .as_ref()
+            .is_some_and(|runtimes| !runtimes.is_empty())
+        && let Err(reason) = admit(worker, request)
+    {
+        reject_log(worker, request, reason);
+    }
+    accepted
+}
+#[cfg(debug_assertions)]
+fn reject_log(worker: &WorkerRegistration, request: &JobRequest, reason: RejectReason) {
+    eprintln!(
+        "allocate: worker {} rejected {} on {}: {}",
+        worker.worker_id, request.op, request.backend, reason
+    );
+}
+#[cfg(not(debug_assertions))]
+fn reject_log(_: &WorkerRegistration, _: &JobRequest, _: RejectReason) {}
 fn allocate(
     s: &mut ManagerData,
     worker: &str,
@@ -573,7 +599,7 @@ fn allocate(
         .filter(|j| {
             j.state == JobState::Queued
                 && j.assignment_id.as_ref().is_none_or(|id| !live.contains(id))
-                && worker_supports_request(&node.info, &j.request)
+                && supports(&node.info, &j.request)
                 && match (worker_public, s.owners.get(&j.job_id)) {
                     (true, _) => true,
                     (false, Some(owner)) => Some(owner) == worker_owner.as_ref(),
@@ -689,6 +715,8 @@ pub fn router(manager: Arc<Manager>) -> Router {
             }),
         )
         .route("/cluster/workers", get(workers))
+        .route("/runtimes", get(runtimes::list))
+        .route("/runtimes/{id}", get(runtimes::get_one))
         .route("/cluster/workers/register", cluster_register)
         .route(
             "/cluster/workers/{id}/drain",
