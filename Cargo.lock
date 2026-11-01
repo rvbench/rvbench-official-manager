@@ -1555,7 +1555,7 @@ dependencies = [
 [[package]]
 name = "rvbench-protocol"
 version = "0.1.0"
-source = "git+https://github.com/rvbench/rvbench-core-rust.git?rev=86cb916f513aa46b97db557916977c240e6f4486#86cb916f513aa46b97db557916977c240e6f4486"
+source = "git+https://github.com/rvbench/rvbench-core-rust.git?rev=a32fb34f1f4f4869d9999fd9da573cfbb4208935#a32fb34f1f4f4869d9999fd9da573cfbb4208935"
 dependencies = [
  "anyhow",
  "axum",
