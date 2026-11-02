@@ -1,0 +1,778 @@
+//! MCP endpoint（Streamable HTTP，纯 JSON 响应，不用 SSE）。
+//!
+//! 只实现 initialize / tools/list / tools/call / ping 四个方法。工具 handler 直接调
+//! manager 的既有函数——这里没有第二套 HTTP 客户端，也没有第二份合同实现。
+use super::*;
+use axum::body::Bytes;
+use axum::http::HeaderMap;
+use axum::http::header::CONTENT_TYPE;
+use std::sync::OnceLock;
+
+const PROTOCOL: &str = "2025-06-18";
+
+/// Streamable HTTP 允许服务端对 POST 直接回一个 JSON 对象；GET 用于服务端推送，
+/// 本服务不提供，按规范回 405。
+pub async fn no_sse() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+pub async fn handle(State(m): State<Arc<Manager>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !origin_ok(&m, &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": {"code": "origin_rejected", "message": "Origin not allowed"}})),
+        )
+            .into_response();
+    }
+
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return rpc_error(Value::Null, -32700, &format!("parse error: {e}")),
+    };
+    let id = msg.get("id").cloned();
+    let Some(method) = msg.get("method").and_then(Value::as_str) else {
+        return rpc_error(id.unwrap_or(Value::Null), -32600, "invalid request");
+    };
+    // 通知（无 id）不回包。
+    let Some(id) = id else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+    let outcome = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {"tools": {"listChanged": false}},
+            "serverInfo": {"name": "rvbench", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools": tool_defs()})),
+        "tools/call" => call_tool(&m, &headers, &params).await,
+        other => Err((-32601, format!("unknown method `{other}`"))),
+    };
+
+    match outcome {
+        Ok(result) => json_response(json!({"jsonrpc": "2.0", "id": id, "result": result})),
+        Err((code, message)) => rpc_error(id, code, &message),
+    }
+}
+
+/// 防 DNS rebinding：只在配置了 base_url 且请求带了 Origin 时校验。
+fn origin_ok(m: &Manager, headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(base) = m.auth.config.base_url() else {
+        return true;
+    };
+    origin == base.origin().ascii_serialization()
+}
+
+fn json_response(v: Value) -> Response {
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "application/json")],
+        serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
+    )
+        .into_response()
+}
+
+fn rpc_error(id: Value, code: i64, message: &str) -> Response {
+    json_response(json!({
+        "jsonrpc": "2.0", "id": id,
+        "error": {"code": code, "message": message},
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// 工具定义
+// ---------------------------------------------------------------------------
+
+fn tool_defs() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "capabilities",
+            "description": "查这台 manager 现在能跑什么。按 op 反查 (runtime, dtypes, kinds)\
+                组合，附每个 runtime 的版本、槽位与在线 worker。提交前先调这个。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "description": "只看这个算子"},
+                    "backend": {"type": "string", "enum": ["k1", "k3"]}
+                }
+            }
+        }),
+        json!({
+            "name": "workers",
+            "description": "列出 worker 的精简状态：在线、ready、容量、占用、失败原因。\
+                用于回答「哪台机器能跑」「为什么没派活」。",
+            "inputSchema": {"type": "object", "properties": {}}
+        }),
+        json!({
+            "name": "preflight",
+            "description": "提交前预检：这个组合能不能排上。返回逐 worker 的准入结果与 \
+                RejectReason。不写账本、不占租约。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "backend": {"type": "string", "enum": ["k1", "k3"]},
+                    "kind": {"type": "string", "enum": ["correctness", "performance"]},
+                    "op": {"type": "string"},
+                    "shape": {"type": "array", "items": {"type": "integer"}},
+                    "dtype": {"type": "string", "enum": ["float32", "float16"]},
+                    "implementation": {"type": "string", "enum": ["triton", "native-c"]},
+                    "runtime": {"type": "string"},
+                    "source_kind": {"type": "string", "enum": ["c", "python", "triton", "mlir"]}
+                },
+                "required": ["backend", "op"]
+            }
+        }),
+        json!({
+            "name": "submit",
+            "description": "提交一个 JobRequest，返回 job 记录。需要 JobSubmit 权限。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"request": {"type": "object"}},
+                "required": ["request"]
+            }
+        }),
+        json!({
+            "name": "job",
+            "description": "按 id 查作业详情：状态、编译与评测结果、日志尾部。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "full": {"type": "boolean", "description": "返回完整日志与源码"}
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "cancel",
+            "description": "取消尚未运行的作业。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"job_id": {"type": "string"}},
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "results",
+            "description": "查结果账本，可按 op / backend / state 过滤。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string"},
+                    "backend": {"type": "string", "enum": ["k1", "k3"]},
+                    "state": {"type": "string",
+                        "enum": ["queued", "running", "done", "failed", "timeout", "canceled"]},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                }
+            }
+        }),
+        json!({
+            "name": "describe",
+            "description": "查合同里某个类型的字段定义：类型、必填、枚举、上下界、示例。\
+                内容取自编译期嵌入的 openapi.json，与当前版本一致。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"kind": {"type": "string",
+                    "description": "如 JobRequest / JobRecord / WorkerRegistration / ResultEntry"}},
+                "required": ["kind"]
+            }
+        }),
+        json!({
+            "name": "explain",
+            "description": "解释拒绝原因或状态的语义、修法、是否值得重试。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"code": {"type": "string"}},
+                "required": ["code"]
+            }
+        }),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 调用分发
+// ---------------------------------------------------------------------------
+
+type ToolResult = Result<Value, (i64, String)>;
+
+async fn call_tool(m: &Arc<Manager>, headers: &HeaderMap, params: &Value) -> ToolResult {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or((-32602, "missing tool name".into()))?;
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+
+    let outcome = match name {
+        "capabilities" => capabilities(m, headers, &args).await,
+        "workers" => list_workers(m, headers).await,
+        "preflight" => preflight(m, &args).await,
+        "submit" => submit_job(m, headers, &args).await,
+        "job" => get_job(m, headers, &args).await,
+        "cancel" => cancel_job(m, headers, &args).await,
+        "results" => list_results(m, &args).await,
+        "describe" => describe(&args),
+        "explain" => explain(&args),
+        other => Err((-32602, format!("unknown tool `{other}`"))),
+    };
+
+    Ok(match outcome {
+        Ok(v) => json!({"content": [{"type": "text", "text": pretty(&v)}]}),
+        Err((_, message)) => json!({
+            "content": [{"type": "text", "text": message}],
+            "isError": true,
+        }),
+    })
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+}
+
+fn need(args: &Value, key: &str) -> Result<String, (i64, String)> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or((-32602, format!("missing `{key}`")))
+}
+
+fn auth_error(e: auth::error::AuthError) -> (i64, String) {
+    api_error(ApiError(e.status, e.message))
+}
+
+/// 业务错误统一成 -32000；鉴权错误保留 401/403 语义供客户端判断。
+fn api_error(e: ApiError) -> (i64, String) {
+    let code = match e.0 {
+        StatusCode::UNAUTHORIZED => -32001,
+        StatusCode::FORBIDDEN => -32003,
+        StatusCode::NOT_FOUND => -32004,
+        StatusCode::CONFLICT => -32009,
+        _ => -32000,
+    };
+    (code, e.1)
+}
+
+// ---------------------------------------------------------------------------
+// 只读工具
+// ---------------------------------------------------------------------------
+
+async fn capabilities(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let viewer = m.auth.resolve(headers).await;
+    let entries = runtimes::visible(m, viewer).await.map_err(api_error)?;
+
+    let backend_of: BTreeMap<String, String> = m
+        .store
+        .tx(|s| {
+            Ok(s.workers
+                .values()
+                .map(|n| {
+                    (
+                        n.info.worker_id.clone(),
+                        n.info.backend.as_str().to_string(),
+                    )
+                })
+                .collect())
+        })
+        .await
+        .map_err(api_error)?;
+
+    let want_op = args.get("op").and_then(Value::as_str);
+    let want_backend = args.get("backend").and_then(Value::as_str);
+
+    let mut runtimes = Vec::new();
+    let mut op_index: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+
+    for entry in &entries {
+        let workers: Vec<&str> = entry["workers"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let backends: Vec<String> = {
+            let mut set: Vec<String> = workers
+                .iter()
+                .filter_map(|w| backend_of.get(*w).cloned())
+                .collect();
+            set.sort();
+            set.dedup();
+            set
+        };
+        if let Some(b) = want_backend
+            && !backends.iter().any(|x| x == b)
+        {
+            continue;
+        }
+
+        let id = entry["id"].as_str().unwrap_or_default().to_string();
+        let ops: Vec<&str> = entry["ops"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for op in &ops {
+            op_index.entry((*op).to_string()).or_default().push(json!({
+                "runtime": id,
+                "backends": backends,
+                "ready": entry["ready"],
+                "slots": entry["slots"],
+                "dtypes": entry["dtypes"],
+                "kinds": entry["kinds"],
+            }));
+        }
+
+        if let Some(op) = want_op
+            && !ops.contains(&op)
+        {
+            continue;
+        }
+
+        let mut row = entry.clone();
+        row["backends"] = json!(backends);
+        runtimes.push(row);
+    }
+
+    Ok(json!({
+        "generated_at": seconds(),
+        "runtimes": runtimes,
+        "ops": if want_op.is_some() { Value::Null } else { json!(op_index) },
+    }))
+}
+
+async fn list_workers(m: &Arc<Manager>, headers: &HeaderMap) -> ToolResult {
+    let principal = m.auth.resolve(headers).await;
+    let Json(v) = workers(
+        State(m.clone()),
+        principal.map(Extension),
+        Query(Full { full: None }),
+    )
+    .await
+    .map_err(api_error)?;
+
+    let now = seconds();
+    let items: Vec<Value> = v
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let info = &row["worker"];
+                    let env = &info["environment"];
+                    let mut ops: Vec<String> = Vec::new();
+                    let mut dtypes: Vec<String> = Vec::new();
+                    // 新协议在 runtimes[] 里声明能力，legacy 在 environment.implementations。
+                    let mut collect = |decl: &Value| {
+                        for key in ["ops", "dtypes"] {
+                            let Some(list) = decl.get(key).and_then(Value::as_array) else {
+                                continue;
+                            };
+                            for item in list.iter().filter_map(Value::as_str) {
+                                let bucket = if key == "ops" { &mut ops } else { &mut dtypes };
+                                if !bucket.iter().any(|x| x == item) {
+                                    bucket.push(item.to_string());
+                                }
+                            }
+                        }
+                    };
+                    let declared: Vec<Value> = info
+                        .get("runtimes")
+                        .and_then(Value::as_array)
+                        .filter(|a| !a.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            env.get("implementations")
+                                .and_then(Value::as_object)
+                                .map(|m| m.values().cloned().collect())
+                                .unwrap_or_default()
+                        });
+                    for decl in declared
+                        .iter()
+                        .filter(|d| d.get("ready") == Some(&json!(true)))
+                    {
+                        collect(decl);
+                    }
+                    ops.sort();
+                    dtypes.sort();
+                    let busy = row["assignments"].as_array().map(Vec::len).unwrap_or(0);
+                    let last_seen = row["last_seen"].as_f64().unwrap_or(0.0);
+                    json!({
+                        "worker_id": info["worker_id"],
+                        "backend": info["backend"],
+                        "board_id": info["board_id"],
+                        "online": now - last_seen <= 30.0,
+                        "ready": info.get("ready").cloned().unwrap_or(json!(false)),
+                        "capacity": info["capacity"],
+                        "busy": busy,
+                        "drained": row["drained"],
+                        "error": env
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.lines().next().unwrap_or(s).to_string()),
+                        "ops": ops,
+                        "dtypes": dtypes,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(json!({"generated_at": now, "items": items}))
+}
+
+async fn list_results(m: &Arc<Manager>, args: &Value) -> ToolResult {
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(20)
+        .clamp(1, 100);
+    let q = ResultQuery {
+        backend: args
+            .get("backend")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        kind: None,
+        limit: Some(limit),
+        offset: None,
+        op: args.get("op").and_then(Value::as_str).map(str::to_string),
+        search: None,
+        state: args
+            .get("state")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        worker_id: None,
+    };
+    let Json(page) = observability::results(State(m.clone()), Query(q))
+        .await
+        .map_err(api_error)?;
+    Ok(page)
+}
+
+async fn get_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    m.auth
+        .check(headers, auth::Permission::JobReadSelf)
+        .await
+        .map_err(auth_error)?;
+    let principal = m.auth.resolve(headers).await;
+    let Json(record) = self::job(
+        State(m.clone()),
+        Path(id),
+        Query(Wait { wait: Some(0) }),
+        principal.map(Extension),
+    )
+    .await
+    .map_err(api_error)?;
+
+    let full = args.get("full").and_then(Value::as_bool).unwrap_or(false);
+    let mut v = serde_json::to_value(&record).unwrap_or(json!({}));
+    if !full {
+        if let Some(logs) = v.get("logs").and_then(Value::as_str) {
+            let tail: Vec<&str> = logs.lines().rev().take(20).collect();
+            v["logs"] = json!(tail.into_iter().rev().collect::<Vec<_>>().join("\n"));
+        }
+        if let Some(obj) = v.as_object_mut()
+            && let Some(req) = obj.get_mut("request").and_then(Value::as_object_mut)
+            && let Some(bytes) = req.get("source").and_then(Value::as_str).map(str::len)
+        {
+            req.insert("source".into(), json!(format!("<{bytes} bytes omitted>")));
+        }
+    }
+    Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// 写工具
+// ---------------------------------------------------------------------------
+
+async fn submit_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let principal = m
+        .auth
+        .check(headers, auth::Permission::JobSubmit)
+        .await
+        .map_err(auth_error)?
+        .or(m.auth.resolve(headers).await);
+
+    let raw = args
+        .get("request")
+        .cloned()
+        .ok_or((-32602, "missing `request`".into()))?;
+    let request: JobRequest = decode("JobRequest", raw).map_err(api_error)?;
+    let sub = principal.as_ref().map(|p| p.sub.clone());
+    let record = m.submit(request, sub).await.map_err(api_error)?;
+    Ok(json!({"job_id": record.job_id, "state": record.state}))
+}
+
+async fn cancel_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    m.auth
+        .check(headers, auth::Permission::JobCancelSelf)
+        .await
+        .map_err(auth_error)?;
+    let principal = m.auth.resolve(headers).await;
+    let Json(record) = self::cancel(State(m.clone()), Path(id), principal.map(Extension))
+        .await
+        .map_err(api_error)?;
+    Ok(json!({"job_id": record.job_id, "state": record.state}))
+}
+
+async fn preflight(m: &Arc<Manager>, args: &Value) -> ToolResult {
+    let request = build_request(args)?;
+    let now = seconds();
+
+    let nodes: Vec<(String, WorkerRegistration, bool, f64)> = m
+        .store
+        .tx(|s| {
+            Ok(s.workers
+                .values()
+                .map(|n| {
+                    (
+                        n.info.worker_id.clone(),
+                        n.info.clone(),
+                        n.drained,
+                        n.last_seen,
+                    )
+                })
+                .collect())
+        })
+        .await
+        .map_err(api_error)?;
+
+    let mut candidates = Vec::new();
+    for (worker_id, info, drained, last_seen) in nodes {
+        let online = now - last_seen <= 30.0;
+        let eligible = online && !drained && info.ready;
+        let supports = worker_supports_request(&info, &request);
+        // 只有声明了 runtimes[] 的 worker 才有结构化拒绝原因。
+        let reason = match &info.runtimes {
+            Some(runtimes) if !runtimes.is_empty() => admit(&info, &request)
+                .err()
+                .map(|r| serde_json::to_value(r).unwrap_or(json!("UNKNOWN"))),
+            _ => None,
+        };
+        candidates.push(json!({
+            "worker_id": worker_id,
+            "backend": info.backend.as_str(),
+            "eligible": eligible,
+            "online": online,
+            "drained": drained,
+            "ready": info.ready,
+            "supports": supports,
+            "reason": reason,
+        }));
+    }
+
+    let admissible = candidates
+        .iter()
+        .any(|c| c["eligible"] == json!(true) && c["supports"] == json!(true));
+
+    Ok(json!({
+        "admissible": admissible,
+        "request": {
+            "backend": request.backend.as_str(),
+            "kind": request.kind.as_str(),
+            "op": request.op,
+            "dtype": request.dtype,
+        },
+        "candidates": candidates,
+    }))
+}
+
+/// preflight 只关心准入维度（backend / kind / op / dtype / runtime / source_kind），
+/// 其余字段用占位值填满合同。
+fn build_request(args: &Value) -> Result<JobRequest, (i64, String)> {
+    let backend = need(args, "backend")?;
+    let op = need(args, "op")?;
+    let shape: Vec<i64> = args
+        .get("shape")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| vec![1]);
+    let mut value = json!({
+        "backend": backend,
+        "kind": args.get("kind").and_then(Value::as_str).unwrap_or("correctness"),
+        "op": op,
+        "shape": shape,
+        "dtype": args.get("dtype").and_then(Value::as_str).unwrap_or("float32"),
+        "seed": 0,
+        "warmup": 0,
+        "repetitions": 1,
+        "timeout_secs": 60,
+    });
+    for key in ["runtime", "implementation", "source_kind", "entry"] {
+        if let Some(v) = args.get(key) {
+            value[key] = v.clone();
+        }
+    }
+    decode("JobRequest", value).map_err(api_error)
+}
+
+// ---------------------------------------------------------------------------
+// 参考工具
+// ---------------------------------------------------------------------------
+
+fn spec() -> &'static Value {
+    static SPEC: OnceLock<Value> = OnceLock::new();
+    SPEC.get_or_init(|| serde_json::from_str(rvbench_protocol::SPEC).expect("SPEC is valid JSON"))
+}
+
+fn describe(args: &Value) -> ToolResult {
+    let kind = need(args, "kind")?;
+    let schema = spec()
+        .pointer(&format!("/components/schemas/{kind}"))
+        .ok_or((-32004, format!("unknown kind `{kind}`")))?;
+
+    let required: Vec<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut fields = Vec::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (name, raw) in props {
+            let node = deref(raw);
+            let mut field = json!({
+                "name": name,
+                "required": required.iter().any(|r| r == name),
+            });
+            for key in [
+                "type",
+                "format",
+                "enum",
+                "pattern",
+                "minimum",
+                "maximum",
+                "minItems",
+                "maxItems",
+                "minLength",
+                "maxLength",
+                "description",
+            ] {
+                if let Some(v) = node.get(key) {
+                    field[key] = v.clone();
+                }
+            }
+            if let Some(items) = node.get("items") {
+                field["items"] = items.get("type").cloned().unwrap_or(json!("object"));
+            }
+            if let Some(referenced) = raw.get("$ref").and_then(Value::as_str) {
+                field["ref"] = json!(referenced.rsplit('/').next().unwrap_or(referenced));
+            }
+            fields.push(field);
+        }
+    }
+
+    let example = if kind == "JobRequest" {
+        serde_json::from_str::<Value>(rvbench_protocol::EXAMPLE_JOB).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    Ok(json!({
+        "kind": kind,
+        "required": required,
+        "fields": fields,
+        "example": example,
+    }))
+}
+
+/// 只解同文件内的一层 `$ref`。深层结构留给调用方再看一次 describe。
+fn deref(node: &Value) -> &Value {
+    let Some(reference) = node.get("$ref").and_then(Value::as_str) else {
+        return node;
+    };
+    let Some(name) = reference.strip_prefix("#/components/schemas/") else {
+        return node;
+    };
+    spec()
+        .pointer(&format!("/components/schemas/{name}"))
+        .unwrap_or(node)
+}
+
+fn explain(args: &Value) -> ToolResult {
+    let code = need(args, "code")?;
+    let (meaning, fix, retryable) = match code.as_str() {
+        "BACKEND_MISMATCH" => (
+            "请求的 backend 不在该 worker 声明的范围",
+            "换 backend，或等该后端的 worker 上线",
+            false,
+        ),
+        "KIND_UNSUPPORTED" => (
+            "runtime 没有声明这个 kind",
+            "换 runtime，或先只跑 correctness",
+            false,
+        ),
+        "RUNTIME_NOT_INSTALLED" => (
+            "worker 上没有这个 runtime 的工具链",
+            "换 runtime；或让 owner 在 worker 上安装",
+            false,
+        ),
+        "RUNTIME_NOT_READY" => (
+            "runtime 已声明但探针未通过",
+            "等 owner 修复；重试没有意义",
+            false,
+        ),
+        "SOURCE_KIND_UNSUPPORTED" => (
+            "源码方言与该 runtime 接受的不符",
+            "triton 源码投 triton runtime；C 源码投 native-c",
+            false,
+        ),
+        "OP_UNSUPPORTED" => (
+            "该 runtime 的 ops[] 不含这个算子",
+            "换 runtime，或等 owner 把算子加进去",
+            false,
+        ),
+        "DTYPE_UNSUPPORTED" => (
+            "该 runtime 不支持这个 dtype",
+            "换 dtype，通常 float32 覆盖最广",
+            false,
+        ),
+        "VERSION_PINNED_MISSING" => (
+            "请求钉了 runtime@x.y，但没有 worker 声明该版本",
+            "去掉版本钉，用默认版本",
+            false,
+        ),
+        "ABI_MISMATCH" => (
+            "候选二进制的 ABI 与 runtime 声明不符",
+            "按 runtime 的 entry.abi 重新编译",
+            false,
+        ),
+        "TOOLCHAIN_FAILED" => (
+            "编译阶段工具链报错",
+            "读 logs 里第一个 error:；这是源码问题",
+            false,
+        ),
+        "TIMEOUT" => (
+            "超过 timeout_secs",
+            "确认 shape 是否撑爆预算，再加 timeout_secs",
+            true,
+        ),
+        "CONTEXT_BUSY" => (
+            "目标 context 被占满",
+            "等，或换 backend；不要立刻重试同一请求",
+            true,
+        ),
+        "queued" => (
+            "作业已入队，等待可调度的 worker",
+            "用 capabilities 与 workers 核对两级 ready 和 ops",
+            true,
+        ),
+        "done" => (
+            "执行完成，不代表数值正确",
+            "看 evaluation.correct 与 evaluation.status",
+            false,
+        ),
+        "failed" => ("执行失败", "读 error 与 logs 尾部定位", false),
+        "timeout" => ("执行超时", "加 timeout_secs，或缩小 shape 定位", true),
+        "canceled" => ("已被取消", "需要结果就重新提交", false),
+        other => return Err((-32004, format!("unknown code `{other}`"))),
+    };
+    Ok(json!({
+        "code": code,
+        "meaning": meaning,
+        "fix": fix,
+        "retryable": retryable,
+    }))
+}

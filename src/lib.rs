@@ -15,6 +15,7 @@ pub mod auth;
 // and observability.rs reference as `console::…`.
 #[path = "console.rs"]
 pub mod console_api;
+pub mod mcp;
 pub mod observability;
 pub mod runtimes;
 pub mod workers;
@@ -715,6 +716,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
             }),
         )
         .route("/cluster/workers", get(workers))
+        .route("/mcp", post(mcp::handle).get(mcp::no_sse))
         .route("/runtimes", get(runtimes::list))
         .route("/runtimes/{id}", get(runtimes::get_one))
         .route("/cluster/workers/register", cluster_register)
@@ -816,7 +818,7 @@ async fn events(
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(m.receive(id, decode("JobEvent", v)?).await?))
 }
-async fn workers(
+pub(crate) async fn workers(
     State(m): State<Arc<Manager>>,
     principal: Option<Extension<Principal>>,
     Query(q): Query<Full>,
@@ -846,8 +848,8 @@ async fn workers(
 }).collect::<Vec<_>>()))).await?))
 }
 #[derive(Deserialize, Default)]
-struct Full {
-    full: Option<bool>,
+pub(crate) struct Full {
+    pub(crate) full: Option<bool>,
 }
 async fn drain(
     State(m): State<Arc<Manager>>,
@@ -909,10 +911,10 @@ async fn list(
     ))
 }
 #[derive(Deserialize, Default)]
-struct Wait {
-    wait: Option<u64>,
+pub(crate) struct Wait {
+    pub(crate) wait: Option<u64>,
 }
-async fn job(
+pub(crate) async fn job(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
     Query(q): Query<Wait>,
@@ -947,7 +949,7 @@ async fn job(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
-async fn cancel(
+pub(crate) async fn cancel(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
     principal: Option<Extension<Principal>>,

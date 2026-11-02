@@ -146,7 +146,10 @@ pub(crate) fn catalog<'a>(workers: impl Iterator<Item = &'a WorkerRegistration>)
 /// Same visibility rule as `/cluster/workers`: anonymous sees public workers, a
 /// login adds its own, an admin sees everything. A catalog row names workers, so
 /// a private fleet must not leak through it.
-async fn visible(m: &Arc<Manager>, viewer: Option<Principal>) -> Result<Vec<Value>, ApiError> {
+pub(crate) async fn visible(
+    m: &Arc<Manager>,
+    viewer: Option<Principal>,
+) -> Result<Vec<Value>, ApiError> {
     let registry = m.auth.workers.clone();
     let is_admin = viewer.as_ref().is_some_and(|p| p.is_admin);
     let viewer_sub = viewer.as_ref().map(|p| p.sub.clone());
