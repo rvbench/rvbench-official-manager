@@ -27,6 +27,23 @@ RISC-V 算子评测的控制面服务。统一接收 `JobRequest`，维护队列
 - `request_id` / `client_request_id` 持久化，重复请求返回同一回执，摘要不同返回 409。
 - 重启读取原 epoch 与授予，不重派在途执行；drain 持久化，只停新分配。
 
+## 硬件指标
+
+`PhaseResult.hardware` 随 `JobRecord` 一起入库，控制面只读、不重算：
+
+| 接口 | 行为 |
+|---|---|
+| `GET /jobs/{id}` | `evaluation.hardware` 原样透出 |
+| `GET /jobs/{id}/hw-metrics` | `{job_id, hardware, reason}`；`format=flat` 时附 `{name,value,unit,cluster}` 行 |
+| `GET /leaderboard?metric=ipc\|stall_ratio\|l1d_miss_rate` | 按该指标重排；缺席或 `unstable` 的条目直接不参榜 |
+
+老 job 没有 `hardware`：两个接口都返回 HTTP 200 与 `hardware: null`，不返回 404。
+worker 送上来的 `hardware` 块若不合 schema，只把该块置空并写警告——终态事件是唯一的结果通路，
+不能因为一个附加字段把 job 挡在门外。
+
+存储上不加宽表：`Store<T>` 是单快照 JSON，没有 `jobs` 表可加列；排序与聚合在内存里做，
+规模受单实例账本限制，与现有的 `/results`、`/leaderboard` 一致。
+
 ## 目录
 
 ```text

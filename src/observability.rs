@@ -79,7 +79,25 @@ pub async fn leaderboard(
         "runtime" => true,
         other => return Err(ApiError::bad(format!("unsupported group_by: {other}"))),
     };
+    let metric = q.metric.clone().unwrap_or_default();
+    if runtime_grouped && metric != LeaderboardQueryMetric::Latency {
+        // Re-grouping by runtime re-sorts by median latency, which would silently
+        // discard the requested ordering. Refuse instead of returning a board that
+        // looks sorted by IPC but is not.
+        return Err(ApiError::bad(
+            "group_by=runtime cannot be combined with metric",
+        ));
+    }
     let page = m.console.leaderboard(q)?;
+    if metric != LeaderboardQueryMetric::Latency {
+        let ids = page
+            .groups
+            .iter()
+            .flat_map(|group| group.entries.iter().map(|entry| entry.job.job_id.clone()))
+            .collect();
+        let records = records_for(&m, ids).await?;
+        return Ok(Json(metric_board(page, &metric, &records)?));
+    }
     if !runtime_grouped {
         return Ok(Json(serde_json::to_value(&page).map_err(ApiError::bad)?));
     }
@@ -90,6 +108,183 @@ pub async fn leaderboard(
         .collect();
     let stamps = stamps_for(&m, ids).await?;
     Ok(Json(runtime_board(page, &stamps)?))
+}
+/// One hardware value per job, read from the durable record so the ranking sees
+/// exactly what the worker measured. `None` means "not rankable": missing
+/// hardware, or a run whose CV exceeded the instability threshold.
+fn metric_value(job: &JobRecord, metric: &LeaderboardQueryMetric) -> Option<f64> {
+    let hardware = job.evaluation.as_ref()?.hardware.as_ref()?;
+    if hardware.unstable {
+        return None;
+    }
+    let derived = &hardware.derived;
+    match metric {
+        LeaderboardQueryMetric::Ipc => derived.ipc,
+        LeaderboardQueryMetric::StallRatio => derived.stall_ratio,
+        LeaderboardQueryMetric::L1dMissRate => derived.l1d_miss_rate,
+        LeaderboardQueryMetric::Latency => None,
+    }
+}
+/// Records for the ids on this page, so a metric never has to be re-derived
+/// from a projection.
+async fn records_for(
+    m: &Arc<Manager>,
+    ids: Vec<String>,
+) -> Result<BTreeMap<String, JobRecord>, ApiError> {
+    m.store
+        .tx(move |s| {
+            Ok(ids
+                .iter()
+                .filter_map(|id| s.jobs.get(id).map(|job| (id.clone(), job.clone())))
+                .collect())
+        })
+        .await
+}
+/// Re-rank every group by one hardware metric. Entries without a value are
+/// dropped rather than ranked last: a zero would read as "measured, and worst".
+fn metric_board(
+    page: LeaderboardPage,
+    metric: &LeaderboardQueryMetric,
+    jobs: &BTreeMap<String, JobRecord>,
+) -> Result<Value, ApiError> {
+    let descending = matches!(metric, LeaderboardQueryMetric::Ipc);
+    let mut groups = Vec::new();
+    let mut excluded = page.excluded;
+    for group in page.groups {
+        let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
+        let mut rows = Vec::new();
+        for entry in group.entries {
+            let value = jobs
+                .get(&entry.job.job_id)
+                .and_then(|job| metric_value(job, metric));
+            match value {
+                Some(value) => {
+                    let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
+                    row["metric"] = json!({"id": metric.as_str(), "value": value});
+                    rows.push((value, row));
+                }
+                None => excluded += 1,
+            }
+        }
+        rows.sort_by(|a, b| {
+            let order = if descending {
+                b.0.total_cmp(&a.0)
+            } else {
+                a.0.total_cmp(&b.0)
+            };
+            order.then(
+                a.1["job"]["job_id"]
+                    .as_str()
+                    .cmp(&b.1["job"]["job_id"].as_str()),
+            )
+        });
+        if rows.is_empty() {
+            continue;
+        }
+        let mut group = template;
+        let entries: Vec<Value> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(rank, (_, mut row))| {
+                row["rank"] = json!(rank + 1);
+                row
+            })
+            .collect();
+        group["entries"] = json!(entries);
+        groups.push(group);
+    }
+    Ok(json!({
+        "generated_at": page.generated_at,
+        "excluded": excluded,
+        "policy": format!(
+            "same-board-and-environment; verified-in-run; latest-per-implementation; {}-{}; unstable-and-unmeasured-excluded",
+            metric.as_str(),
+            if descending { "descending" } else { "ascending" }
+        ),
+        "metric": metric.as_str(),
+        "groups": groups,
+    }))
+}
+/// `GET /jobs/{id}/hw-metrics`: the stored snapshot plus a flat projection for
+/// CLI and reports. Old jobs answer 200 with `hardware: null`, never 404.
+#[derive(Deserialize, Default)]
+pub struct HwQuery {
+    format: Option<String>,
+}
+pub async fn hw_metrics(
+    State(m): State<Arc<Manager>>,
+    Path(id): Path<String>,
+    Query(q): Query<HwQuery>,
+    principal: Option<Extension<Principal>>,
+) -> Result<Json<Value>, ApiError> {
+    crate::guard_owner(&m, &id, principal.as_ref()).await?;
+    let format = q.format.as_deref().unwrap_or("full");
+    if !["full", "flat"].contains(&format) {
+        return Err(ApiError::bad("format must be full or flat"));
+    }
+    let record = m
+        .store
+        .tx(move |s| s.jobs.get(&id).cloned().ok_or_else(ApiError::missing))
+        .await?;
+    let hardware = record
+        .evaluation
+        .as_ref()
+        .and_then(|phase| phase.hardware.clone());
+    let reason = record
+        .evaluation
+        .as_ref()
+        .and_then(|phase| phase.details.additional_properties.get("hardware_reason"))
+        .cloned();
+    if format == "flat" {
+        return Ok(Json(json!({
+            "job_id": record.job_id,
+            "hardware": hardware,
+            "reason": reason,
+            "flat": hardware.as_ref().map(flatten).unwrap_or_default(),
+        })));
+    }
+    Ok(Json(json!({
+        "job_id": record.job_id,
+        "hardware": hardware,
+        "reason": reason,
+    })))
+}
+/// `{name, value, unit}` rows, in the order counters were collected, then the
+/// derived block. Unsupported units are skipped: a flat report lists values.
+fn flatten(hardware: &HardwareMetrics) -> Vec<Value> {
+    const DERIVED: &[(&str, &str)] = &[
+        ("ipc", "insn/cycle"),
+        ("l1d_miss_rate", "ratio"),
+        ("stall_ratio", "ratio"),
+        ("branch_miss_rate", "ratio"),
+        ("core_busy", "ratio"),
+    ];
+    let mut rows = Vec::new();
+    for counter in &hardware.counters {
+        if !counter.supported {
+            continue;
+        }
+        let Some(value) = counter.value else { continue };
+        rows.push(json!({
+            "name": counter.name,
+            "value": value,
+            "unit": counter.unit,
+            "cluster": counter.cluster,
+        }));
+    }
+    for (name, unit) in DERIVED {
+        let value = match *name {
+            "ipc" => hardware.derived.ipc,
+            "l1d_miss_rate" => hardware.derived.l1d_miss_rate,
+            "stall_ratio" => hardware.derived.stall_ratio,
+            "branch_miss_rate" => hardware.derived.branch_miss_rate,
+            _ => hardware.derived.core_busy,
+        };
+        if let Some(value) = value {
+            rows.push(json!({"name": name, "value": value, "unit": unit, "cluster": Value::Null}));
+        }
+    }
+    rows
 }
 /// Subdivide every workload group by runtime. A ranking is only meaningful for
 /// the same op/shape/dtype/seed on the same board, so the workload key is kept
@@ -620,6 +815,163 @@ mod tests {
             "shape": [64, 64],
             "warmup": 1,
         })
+    }
+    #[test]
+    fn metric_board_drops_unstable_and_unmeasured_instead_of_ranking_them_last() {
+        let hardware = |ipc: f64, unstable: bool| {
+            serde_json::from_value::<HardwareMetrics>(json!({
+                "platform": "spacemit-k3",
+                "perf_version": "6.18.3",
+                "kernel": null,
+                "scope": {"mode":"process","cluster":"X100","duration_ms":1.0,"samples":3,"cv_max":0.01},
+                "topology": {"cpus_total": 16, "clusters": []},
+                "counters": [],
+                "derived": {"ipc":ipc,"l1d_miss_rate":0.03,"stall_ratio":0.6,"branch_miss_rate":0.01,"core_busy":0.9},
+                "per_cluster": [],
+                "unstable": unstable,
+                "reason": null
+            }))
+            .unwrap()
+        };
+        let job = |id: &str, hardware: Option<HardwareMetrics>| {
+            let mut r =
+                record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap());
+            r.job_id = id.into();
+            r.state = JobState::Done;
+            r.evaluation = Some(PhaseResult {
+                status: PhaseStatus::Passed,
+                details: serde_json::from_value(json!({"correct":true})).unwrap(),
+                artifacts: Vec::new(),
+                hardware,
+            });
+            r
+        };
+        let mut jobs = BTreeMap::new();
+        for id in ["a", "b", "c"] {
+            jobs.insert(
+                id.to_string(),
+                job(
+                    id,
+                    match id {
+                        "a" => Some(hardware(0.70, false)),
+                        "b" => Some(hardware(0.95, true)),
+                        _ => None,
+                    },
+                ),
+            );
+        }
+        let page: LeaderboardPage = serde_json::from_value(json!({
+            "generated_at": 1.0,
+            "excluded": 0,
+            "policy": "x",
+            "groups": [{
+                "group_id": "w1",
+                "board_id": "A",
+                "backend": "k3",
+                "op": "add",
+                "shape": [64, 64],
+                "dtype": "float32",
+                "seed": 1,
+                "warmup": 1,
+                "repetitions": 2,
+                "environment_sha256": "e".repeat(64),
+                "clock": "test",
+                "entries": [ranked("a", 2.0), ranked("b", 1.0), ranked("c", 3.0)],
+            }],
+        }))
+        .unwrap();
+        let board = metric_board(page, &LeaderboardQueryMetric::Ipc, &jobs).unwrap();
+        let entries = &board["groups"][0]["entries"];
+        assert_eq!(entries.as_array().unwrap().len(), 1);
+        assert_eq!(entries[0]["job"]["job_id"], "a");
+        assert_eq!(entries[0]["rank"], 1);
+        assert_eq!(entries[0]["metric"]["value"], 0.7);
+        assert_eq!(entries[0]["metric"]["id"], "ipc");
+        assert_eq!(board["excluded"], 2, "unstable 与未采集的都不进榜");
+        assert_eq!(board["metric"], "ipc");
+        assert!(board["policy"].as_str().unwrap().contains("ipc-descending"));
+        // 停顿占比是升序：越小越好。
+        let board = metric_board(
+            serde_json::from_value(json!({
+                "generated_at": 1.0, "excluded": 0, "policy": "x",
+                "groups": [{
+                    "group_id": "w1", "board_id": "A", "backend": "k3", "op": "add",
+                    "shape": [64, 64], "dtype": "float32", "seed": 1, "warmup": 1,
+                    "repetitions": 2, "environment_sha256": "e".repeat(64), "clock": "test",
+                    "entries": [ranked("x", 1.0), ranked("y", 2.0)],
+                }],
+            }))
+            .unwrap(),
+            &LeaderboardQueryMetric::StallRatio,
+            &BTreeMap::from([
+                ("x".to_string(), job("x", Some(hardware(0.5, false)))),
+                ("y".to_string(), job("y", Some(hardware(0.9, false)))),
+            ]),
+        )
+        .unwrap();
+        // stall_ratio 两边相同（0.6），按 job_id 兜底排序即 x → y。
+        assert_eq!(board["groups"][0]["entries"][0]["job"]["job_id"], "x");
+        assert!(
+            board["policy"]
+                .as_str()
+                .unwrap()
+                .contains("stall_ratio-ascending")
+        );
+    }
+    #[test]
+    fn flat_projection_lists_values_and_skips_unsupported_units() {
+        let hardware: HardwareMetrics = serde_json::from_value(json!({
+            "platform": "spacemit-k3",
+            "perf_version": null,
+            "kernel": null,
+            "scope": {"mode":"process","cluster":null,"duration_ms":null,"samples":1,"cv_max":null},
+            "topology": {"cpus_total": 16, "clusters": []},
+            "counters": [
+                {"name":"cycles","event":"cycles","selector":null,"cluster":"X100","value":100.0,"unit":"count","supported":true,"reason":null},
+                {"name":"l2_cache_misses","event":null,"selector":null,"cluster":null,"value":null,"unit":"count","supported":false,"reason":"no_counter_on_k3"}
+            ],
+            "derived": {"ipc":0.7,"l1d_miss_rate":null,"stall_ratio":0.5,"branch_miss_rate":null,"core_busy":0.9},
+            "per_cluster": [],
+            "unstable": false,
+            "reason": null
+        }))
+        .unwrap();
+        let rows = flatten(&hardware);
+        let names: Vec<&str> = rows.iter().filter_map(|r| r["name"].as_str()).collect();
+        assert_eq!(names, ["cycles", "ipc", "stall_ratio", "core_busy"]);
+        assert!(rows.iter().all(|r| r["value"].as_f64().is_some()));
+        assert_eq!(rows[1]["unit"], "insn/cycle");
+    }
+    #[test]
+    fn an_invalid_hardware_block_is_dropped_not_rejected() {
+        let mut event = json!({
+            "assignment": null,
+            "event_id": "x:terminal",
+            "event_seq": 1,
+            "record": {
+                "job_id": "j", "worker_id": "w",
+                "evaluation": {
+                    "status": "passed",
+                    "details": {},
+                    "artifacts": [],
+                    // `supported` 缺失：这是契约要拦的字段漂移，但不能把终态事件挡在门外。
+                    "hardware": {"platform":"spacemit-k3","counters":[{"name":"cycles","value":1.0}],"unstable":false}
+                }
+            }
+        });
+        assert!(
+            validate(
+                "HardwareMetrics",
+                &event["record"]["evaluation"]["hardware"]
+            )
+            .is_err()
+        );
+        event = drop_invalid_hardware(event);
+        assert!(event["record"]["evaluation"]["hardware"].is_null());
+        assert_eq!(
+            event["record"]["evaluation"]["status"], "passed",
+            "证据本身必须留下"
+        );
     }
     #[test]
     fn runtime_grouping_keeps_the_workload_key_and_splits_by_runtime() {

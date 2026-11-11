@@ -666,6 +666,8 @@ pub fn router(manager: Arc<Manager>) -> Router {
     let jobs_write = post(submit).route_layer(require!(auth::Permission::JobSubmit));
     let jobs_read = get(list).route_layer(require!(auth::Permission::JobReadSelf));
     let job_read = get(job).route_layer(require!(auth::Permission::JobReadSelf));
+    let job_hw =
+        get(observability::hw_metrics).route_layer(require!(auth::Permission::JobReadSelf));
     let job_cancel = delete(cancel).route_layer(require!(auth::Permission::JobCancelSelf));
     let cluster_register = post(register).route_layer(require!(auth::Permission::WorkerRegister));
     let cluster_claim = post(claim).route_layer(require!(auth::Permission::WorkerExecute));
@@ -682,6 +684,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
     Router::new()
         .route("/jobs", jobs_write.merge(jobs_read))
         .route("/jobs/{id}", job_read.merge(job_cancel))
+        .route("/jobs/{id}/hw-metrics", job_hw)
         .merge(auth::routes::router())
         .route("/workers", workers_write.merge(workers_list))
         .route("/workers/{id}/tokens", worker_rotate)
@@ -816,7 +819,33 @@ async fn events(
     Path(id): Path<String>,
     RawJson(v): RawJson,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(m.receive(id, decode("JobEvent", v)?).await?))
+    Ok(Json(
+        m.receive(id, decode("JobEvent", drop_invalid_hardware(v))?)
+            .await?,
+    ))
+}
+/// A worker whose `hardware` block drifted must not wedge the job: the event is
+/// the only way a terminal record ever lands, and a rejected event would be
+/// retried forever. Drop the block to `null`, keep the rest of the evidence, and
+/// leave a warning so field drift is visible instead of silent.
+fn drop_invalid_hardware(mut event: Value) -> Value {
+    for phase in ["compilation", "evaluation"] {
+        let Some(hardware) = event["record"][phase].get("hardware").cloned() else {
+            continue;
+        };
+        if hardware.is_null() {
+            continue;
+        }
+        if let Err(error) = validate("HardwareMetrics", &hardware) {
+            eprintln!(
+                "warn: {} dropped an invalid hardware block for job {}: {error}",
+                event["record"]["job_id"].as_str().unwrap_or("?"),
+                event["record"]["worker_id"].as_str().unwrap_or("?"),
+            );
+            event["record"][phase]["hardware"] = Value::Null;
+        }
+    }
+    event
 }
 pub(crate) async fn workers(
     State(m): State<Arc<Manager>>,
@@ -921,21 +950,7 @@ pub(crate) async fn job(
     principal: Option<Extension<Principal>>,
 ) -> Result<Json<JobRecord>, ApiError> {
     // Owner or admin; anyone else gets 404 so job ids cannot be enumerated (design §2).
-    if let Some(Extension(p)) = &principal
-        && !p.is_admin
-        && m.auth.config.mode == auth::AuthMode::Enforce
-    {
-        let owner = m
-            .store
-            .tx({
-                let id = id.clone();
-                move |s| Ok(s.owners.get(&id).cloned())
-            })
-            .await?;
-        if owner.as_deref() != Some(p.sub.as_str()) {
-            return Err(ApiError::missing());
-        }
-    }
+    guard_owner(&m, &id, principal.as_ref()).await?;
     let until = Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(25));
     loop {
         let id = id.clone();
@@ -947,6 +962,27 @@ pub(crate) async fn job(
             return Ok(Json(r));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+/// Owner check shared by every per-job read. Unknown and foreign ids collapse to
+/// 404 so a job id cannot be probed for existence.
+pub(crate) async fn guard_owner(
+    m: &Arc<Manager>,
+    id: &str,
+    principal: Option<&Extension<Principal>>,
+) -> Result<(), ApiError> {
+    let Some(Extension(p)) = principal else {
+        return Ok(());
+    };
+    if p.is_admin || m.auth.config.mode != auth::AuthMode::Enforce {
+        return Ok(());
+    }
+    let key = id.to_string();
+    let owner = m.store.tx(move |s| Ok(s.owners.get(&key).cloned())).await?;
+    if owner.as_deref() == Some(p.sub.as_str()) {
+        Ok(())
+    } else {
+        Err(ApiError::missing())
     }
 }
 pub(crate) async fn cancel(

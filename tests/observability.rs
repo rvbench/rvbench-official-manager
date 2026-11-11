@@ -102,3 +102,52 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
     .unwrap();
     assert_eq!(before, m.console.snapshot().metrics);
 }
+
+#[tokio::test]
+async fn hw_metrics_answers_null_for_a_job_without_hardware() {
+    let t = tempfile::tempdir().unwrap();
+    let m = Manager::open(Config {
+        listen: "127.0.0.1:0".into(),
+        data_dir: t.path().into(),
+        victoriametrics: None,
+        auth: None,
+        worker_tokens: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = tokio::spawn(axum::serve(listener, rvbench_manager::router(m.clone())).into_future());
+    let c = reqwest::Client::new();
+    let request: JobRequest = serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+    let job = m.submit(request, None).await.unwrap();
+
+    for suffix in ["", "?format=flat"] {
+        let response = c
+            .get(format!("{base}/jobs/{}/hw-metrics{suffix}", job.job_id))
+            .send()
+            .await
+            .unwrap();
+        // 老 job 不是错误：200 + null，前端据此显示"未采集"。
+        assert_eq!(response.status(), 200);
+        let v: Value = response.json().await.unwrap();
+        assert!(v["hardware"].is_null());
+        assert_eq!(v["job_id"], job.job_id);
+        if !suffix.is_empty() {
+            assert_eq!(v["flat"], json!([]));
+        }
+    }
+    let bad = c
+        .get(format!("{base}/jobs/{}/hw-metrics?format=csv", job.job_id))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+    let missing = c
+        .get(format!("{base}/jobs/nope/hw-metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    app.abort();
+}

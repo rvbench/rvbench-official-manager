@@ -99,6 +99,46 @@
         "security": []
       }
     },
+    "/jobs/{id}/hw-metrics": {
+      "get": {
+        "operationId": "getManagerJobHardware",
+        "summary": "Hardware counters recorded for one run",
+        "description": "Returns 200 with hardware=null for jobs that predate collection or whose worker had no perf; adds a flat {name,value,unit,cluster} projection when format=flat.",
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "description": "Invalid format"
+          },
+          "404": {
+            "description": "Unknown job"
+          }
+        },
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "full",
+                "flat"
+              ]
+            }
+          }
+        ]
+      }
+    },
     "/jobs/{id}": {
       "get": {
         "operationId": "getManagerJob",
