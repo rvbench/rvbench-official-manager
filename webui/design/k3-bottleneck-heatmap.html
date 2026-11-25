@@ -1,0 +1,633 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>K3 性能瓶颈热力图 · 任务详情</title>
+<style>
+  /* ============ 设计令牌：亮色 ============ */
+  :root {
+    color-scheme: light;
+
+    --bg: #f4f6f9;
+    --panel: #ffffff;
+    --tile: #fafbfd;
+    --line: #e1e8f0;
+    --line-soft: #e8edf4;
+
+    --ink: #0e1520;
+    --ink-2: #5a6776;
+    --ink-3: #7a8794;
+    --ink-4: #64707f;
+
+    --link: #c2cbd8;
+    --track: #e8edf4;
+
+    --accent: #cf3339;
+    --ok: #12805c;
+    --ok-fill: rgba(18, 128, 92, .12);
+    --ok-line: rgba(18, 128, 92, .34);
+
+    --sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", "SF Mono", Consolas, monospace;
+  }
+
+  /* ============ 热力色阶：利用率越高越红 ============ */
+  /* --c 数字色 / --fill 框体填充 / --stroke 描边 / --bar 底部热度条 */
+  .h0 { --c: #2c6fb5; --fill: rgba(44, 111, 181, .045); --stroke: rgba(44, 111, 181, .18); --bar: rgba(44, 111, 181, .55); }
+  .h1 { --c: #12805c; --fill: rgba(18, 128, 92, .06);   --stroke: rgba(18, 128, 92, .22);  --bar: rgba(18, 128, 92, .60); }
+  .h2 { --c: #94731a; --fill: rgba(148, 115, 26, .07);  --stroke: rgba(148, 115, 26, .26); --bar: rgba(148, 115, 26, .60); }
+  .h3 { --c: #c4621f; --fill: rgba(196, 98, 31, .09);   --stroke: rgba(196, 98, 31, .30);  --bar: rgba(196, 98, 31, .70); }
+  .h4 { --c: #cf3339; --fill: rgba(207, 51, 57, .10);   --stroke: rgba(207, 51, 57, .34);  --bar: rgba(207, 51, 57, .85); }
+
+  * { box-sizing: border-box; }
+
+  html, body { margin: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    font-size: 12px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .page {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 24px 24px 26px;
+  }
+
+  /* ============ 顶栏 ============ */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    height: 30px;
+  }
+
+  .crumb {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-2);
+  }
+
+  .crumb .sep { color: #b9c2ce; }
+
+  .crumb .id { font-family: var(--mono); color: #55637a; }
+
+  .actions { display: flex; align-items: center; gap: 10px; }
+
+  /* 视图切换：两版设计对应两个视图 */
+  .seg {
+    display: flex;
+    gap: 2px;
+    padding: 2px;
+    background: #eff3f9;
+    border: 1px solid #e1e8f0;
+    border-radius: 8px;
+  }
+
+  .seg button {
+    height: 22px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .seg button[aria-selected="true"] {
+    background: #fff;
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(16, 24, 32, .08);
+  }
+
+  .btn {
+    height: 28px;
+    padding: 0 12px;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    background: #101820;
+    color: #fff;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .btn.ghost {
+    background: #fff;
+    border-color: #dce3ec;
+    color: #253040;
+  }
+
+  /* ============ 标题 ============ */
+  .titlebar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 18px 0 16px;
+  }
+
+  .titlebar h1 {
+    margin: 0;
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -.3px;
+    color: #0a1118;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    height: 21px;
+    padding: 0 9px;
+    border-radius: 11px;
+    background: var(--ok-fill);
+    border: 1px solid var(--ok-line);
+    color: #14795a;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: .4px;
+  }
+
+  .meta {
+    margin-left: auto;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: #67748a;
+  }
+
+  /* ============ 框图面板 ============ */
+  .board {
+    padding: 16px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+  }
+
+  .canvas {
+    display: grid;
+    grid-template-columns: 760fr 284fr 292fr;
+    gap: 12px;
+    align-items: stretch;
+  }
+
+  /* 组面板：分组底 + 细描边，内部不再叠色 */
+  .group {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px;
+    background: var(--tile);
+    border: 1px solid var(--line-soft);
+    border-radius: 12px;
+  }
+
+  .group-label {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 9px;
+    font-weight: 500;
+    letter-spacing: 1.4px;
+    color: var(--ink-3);
+  }
+
+  /* 组之间的一像素连线 */
+  .tick {
+    position: absolute;
+    top: 100%;
+    left: var(--x, 50%);
+    width: 1px;
+    height: 12px;
+    background: var(--link);
+  }
+
+  .tick.arrow::after {
+    content: "";
+    position: absolute;
+    left: -2px;
+    bottom: 1px;
+    width: 5px;
+    height: 5px;
+    border-right: 1.2px solid var(--link);
+    border-bottom: 1.2px solid var(--link);
+    transform: rotate(45deg);
+    background: transparent;
+  }
+
+  /* --- 计算簇：2×2 --- */
+  .clusters {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+    gap: 12px;
+    flex: 1;
+  }
+
+  .cluster {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 7px;
+    padding: 13px;
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+    background-color: var(--fill);
+    background-image: radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--c) 12%, transparent), transparent 68%);
+  }
+
+  .cluster .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cluster .name { font-size: 13px; font-weight: 600; color: #141c26; }
+  .cluster .pct  { font-family: var(--mono); font-size: 18px; font-weight: 600; letter-spacing: -.3px; color: var(--c); }
+
+  .cluster .spec,
+  .cluster .metric {
+    font-family: var(--mono);
+    font-size: 9.5px;
+    color: var(--ink-3);
+  }
+
+  .cluster .metric { color: color-mix(in srgb, var(--c) 62%, #5a6776); }
+
+  .bar {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--bar);
+  }
+
+  /* --- 内存 / 加速器：三块竖排 --- */
+  .stack { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+
+  .block {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    gap: 6px;
+    padding: 11px;
+    border: 1px solid var(--stroke);
+    border-radius: 9px;
+    background-color: var(--fill);
+  }
+
+  /* 最热的两个块叠一层径向热斑 */
+  .block.hot {
+    background-image: radial-gradient(circle at 26% 34%, color-mix(in srgb, var(--c) 20%, transparent), transparent 72%);
+  }
+
+  .block .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .block .name { font-size: 11.5px; font-weight: 600; color: #1a2430; }
+  .block .pct  { font-family: var(--mono); font-size: 16px; font-weight: 600; letter-spacing: -.3px; color: var(--c); }
+  .block .spec { font-family: var(--mono); font-size: 9px; color: var(--ink-3); }
+  .block .bar  { margin-top: auto; }
+
+  /* perf 无计数器的单元：虚线灰块 + 破折号表示"测不到" */
+  .nocounter {
+    border: 1px dashed #d3dce7;
+    background: #f2f5f9;
+    background-image: none;
+  }
+
+  .nocounter .name { color: #5a6776; font-weight: 500; }
+  .nocounter .pct  { color: #97a3b2; }
+  .nocounter .spec { color: #97a3b2; }
+  .nocounter .bar  { background: var(--line-soft); }
+
+  /* --- 一致性总线 --- */
+  .bus {
+    position: relative;
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    height: 48px;
+    padding: 0 16px;
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+    background-color: var(--fill);
+  }
+
+  .bus .name { font-size: 11.5px; font-weight: 600; color: #1a2430; }
+  .bus .spec { font-family: var(--mono); font-size: 9px; color: color-mix(in srgb, var(--c) 45%, #5a6776); }
+  .bus .pct  { font-family: var(--mono); font-size: 17px; font-weight: 600; color: var(--c); }
+
+  /* --- I/O 一行四块 --- */
+  .io { grid-column: 1 / -1; }
+
+  .io .row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+
+  .io .cell {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 66px;
+    padding: 0 12px;
+    border: 1px solid var(--stroke);
+    border-radius: 8px;
+    background-color: var(--fill);
+  }
+
+  .io .name { font-size: 11px; font-weight: 600; color: #1a2430; }
+  .io .pct  { font-family: var(--mono); font-size: 14px; font-weight: 600; color: var(--c); }
+
+  /* ============ 图例 ============ */
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 4px 0;
+    font-size: 10px;
+    color: var(--ink-4);
+  }
+
+  .legend .item { display: inline-flex; align-items: center; gap: 6px; }
+
+  .legend .sw { width: 8px; height: 8px; border-radius: 2px; }
+
+  .legend .note { margin-left: auto; color: #7a8794; }
+
+  /* ============ 热点卡 ============ */
+  .hotspots {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+    padding-top: 14px;
+  }
+
+  .hotspot {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px;
+    background: var(--panel);
+    border: 1px solid var(--stroke);
+    border-radius: 10px;
+  }
+
+  .hotspot .accent {
+    flex: none;
+    width: 3px;
+    height: 30px;
+    border-radius: 2px;
+    background: var(--c);
+  }
+
+  .hotspot .body { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+  .hotspot .name { font-size: 11.5px; font-weight: 600; }
+  .hotspot .desc { font-size: 10px; color: var(--ink-2); }
+  .hotspot .pct  { font-family: var(--mono); font-size: 17px; font-weight: 600; letter-spacing: -.3px; color: var(--c); }
+
+  /* 无计数器状态要在组件样式之后覆盖，否则 --c 未定义会退回默认色 */
+  .block.nocounter,
+  .io .cell.nocounter,
+  .bus.nocounter,
+  .hotspot.nocounter {
+    border: 1px dashed #d3dce7;
+    background: #f2f5f9;
+    background-image: none;
+  }
+
+  .bus.nocounter .pct,
+  .io .cell.nocounter .pct,
+  .hotspot.nocounter .pct { color: #97a3b2; }
+
+  .hotspot.nocounter .accent { background: #c2cbd8; }
+
+  /* ============ 窄屏 ============ */
+  @media (max-width: 1180px) {
+    .canvas { grid-template-columns: 1fr 1fr; }
+    /* 计算单元占满整行，内存与加速器并排落到下一行 */
+    .group.compute { grid-column: 1 / -1; }
+    .group.compute .tick { display: none; }
+    .group.mem { grid-column: 1; }
+    .group.acc { grid-column: 2; }
+    .hotspots { grid-template-columns: 1fr; }
+    .meta { display: none; }
+  }
+
+  @media (max-width: 760px) {
+    .page { padding: 16px; }
+    .canvas { grid-template-columns: 1fr; }
+    .group.compute, .group.mem, .group.acc { grid-column: 1 / -1; }
+    .clusters { grid-template-columns: 1fr; grid-template-rows: none; }
+    .io .row { grid-template-columns: 1fr 1fr; }
+    .tick { display: none; }
+    .titlebar { flex-wrap: wrap; }
+    .titlebar h1 { font-size: 20px; }
+  }
+</style>
+</head>
+<body>
+<main class="page">
+
+  <header class="topbar">
+    <nav class="crumb" aria-label="面包屑">
+      <span>任务</span>
+      <span class="sep">/</span>
+      <span class="id">#RV-2481</span>
+    </nav>
+    <div class="actions">
+      <div class="seg" role="tablist" aria-label="视图">
+        <button role="tab" aria-selected="true">框图视图</button>
+        <button role="tab" aria-selected="false">卡片视图</button>
+      </div>
+      <button class="btn ghost" type="button">重新运行</button>
+      <button class="btn" type="button">导出报告</button>
+    </div>
+  </header>
+
+  <div class="titlebar">
+    <h1>fused_moe · triton · fp16</h1>
+    <span class="chip">已完成</span>
+    <span class="meta">k3-0-16g · 42.6 s · 采样 10 ms</span>
+  </div>
+
+  <section class="board" aria-label="K3 架构利用率热力图">
+    <div class="canvas">
+
+      <!-- 计算单元 -->
+      <section class="group compute">
+        <h2 class="group-label">COMPUTING UNIT · 8×X100 + 8×A100</h2>
+        <div class="clusters">
+          <article class="cluster" data-util="94">
+            <div class="row"><span class="name">Cluster A</span><span class="pct">94%</span></div>
+            <div class="spec">X100 ×4 · L2 4 MB · FPU / AI</div>
+            <div class="metric">IPC 0.72 · L1D 缺失 3.1%</div>
+            <div class="bar"></div>
+          </article>
+          <article class="cluster" data-util="88">
+            <div class="row"><span class="name">Cluster B</span><span class="pct">88%</span></div>
+            <div class="spec">X100 ×4 · L2 4 MB · FPU / AI</div>
+            <div class="metric">IPC 0.66 · L1D 缺失 4.8%</div>
+            <div class="bar"></div>
+          </article>
+          <article class="cluster" data-util="22">
+            <div class="row"><span class="name">Cluster C</span><span class="pct">22%</span></div>
+            <div class="spec">A100 ×4 · 1MB L2 + 1.5MB TCM</div>
+            <div class="metric">IPC 0.35 · L1D 缺失 1.1%</div>
+            <div class="bar"></div>
+          </article>
+          <article class="cluster" data-util="9">
+            <div class="row"><span class="name">Cluster D</span><span class="pct">9%</span></div>
+            <div class="spec">A100 ×4 · 1MB L2 + 1.5MB TCM</div>
+            <div class="metric">IPC 0.33 · L1D 缺失 0.9%</div>
+            <div class="bar"></div>
+          </article>
+        </div>
+        <span class="tick" style="--x: 25.6%"></span>
+        <span class="tick" style="--x: 74.4%"></span>
+      </section>
+
+      <!-- 内存 -->
+      <section class="group mem">
+        <h2 class="group-label">MEMORY</h2>
+        <div class="stack">
+          <article class="block nocounter">
+            <div class="row"><span class="name">DDR Controller</span><span class="pct">—</span></div>
+            <div class="spec">perf 无计数器 · 需 DDRC 寄存器</div>
+            <div class="bar"></div>
+          </article>
+          <article class="block nocounter">
+            <div class="row"><span class="name">DDR PHY</span><span class="pct">—</span></div>
+            <div class="spec">perf 无计数器</div>
+            <div class="bar"></div>
+          </article>
+          <article class="block nocounter">
+            <div class="row"><span class="name">LPDDR5-6400</span><span class="pct">—</span></div>
+            <div class="spec">峰值 51.2 GB/s · 32 GB</div>
+            <div class="bar"></div>
+          </article>
+        </div>
+        <span class="tick" style="--x: 50%"></span>
+      </section>
+
+      <!-- 加速器 -->
+      <section class="group acc">
+        <h2 class="group-label">ACCELERATORS · NO COUNTERS</h2>
+        <div class="stack">
+          <article class="block nocounter">
+            <div class="row"><span class="name">X100 AI Core</span><span class="pct">—</span></div>
+            <div class="spec">perf 无计数器</div>
+          </article>
+          <article class="block nocounter">
+            <div class="row"><span class="name">GPU · OpenCL</span><span class="pct">—</span></div>
+            <div class="spec">perf 无计数器</div>
+          </article>
+          <article class="block nocounter">
+            <div class="row"><span class="name">VPU</span><span class="pct">—</span></div>
+            <div class="spec">perf 无计数器</div>
+          </article>
+        </div>
+        <span class="tick" style="--x: 50%"></span>
+      </section>
+
+      <!-- 一致性总线 -->
+      <div class="bus nocounter">
+        <div>
+          <div class="name">Coherent Interconnect Bus</div>
+          <div class="spec">perf 无计数器 · 需 SoC PMU</div>
+        </div>
+        <span class="pct">—</span>
+        <span class="tick arrow" style="--x: 50%"></span>
+      </div>
+
+      <!-- I/O -->
+      <section class="group io">
+        <h2 class="group-label">I/O &amp; SYSTEM · NO COUNTERS</h2>
+        <div class="row">
+          <div class="cell nocounter"><span class="name">IOMAU / DMA</span><span class="pct">—</span></div>
+          <div class="cell nocounter"><span class="name">PCIe 3.0 ×8</span><span class="pct">—</span></div>
+          <div class="cell nocounter"><span class="name">SRAM 512 KB</span><span class="pct">—</span></div>
+          <div class="cell nocounter"><span class="name">RCPU 实时核</span><span class="pct">—</span></div>
+        </div>
+      </section>
+
+    </div>
+
+    <div class="legend">
+      <span class="item"><i class="sw" style="background:#2c6fb5"></i>0–24 空闲</span>
+      <span class="item"><i class="sw" style="background:#12805c"></i>25–44 裕量</span>
+      <span class="item"><i class="sw" style="background:#94731a"></i>45–64 偏高</span>
+      <span class="item"><i class="sw" style="background:#c4621f"></i>65–84 紧张</span>
+      <span class="item"><i class="sw" style="background:#cf3339"></i>85+ 饱和</span>
+      <span class="note">框体填充 = 核占用（task-clock / 墙钟）· 灰块 = perf 无计数器</span>
+    </div>
+  </section>
+
+  <!-- 热点 -->
+  <div class="hotspots">
+    <article class="hotspot" data-util="94">
+      <span class="accent"></span>
+      <div class="body">
+        <span class="name">X100 核占用</span>
+        <span class="desc">两个 X100 簇接近满载</span>
+      </div>
+      <span class="pct">94%</span>
+    </article>
+    <article class="hotspot" data-util="68">
+      <span class="accent"></span>
+      <div class="body">
+        <span class="name">停顿占比</span>
+        <span class="desc">frontend 停顿 / cycles；L1D 缺失为主因</span>
+      </div>
+      <span class="pct">68.4%</span>
+    </article>
+    <article class="hotspot nocounter">
+      <span class="accent"></span>
+      <div class="body">
+        <span class="name">DDR / 总线</span>
+        <span class="desc">perf 无计数器；需 DDRC 寄存器</span>
+      </div>
+      <span class="pct">待接入</span>
+    </article>
+  </div>
+
+</main>
+
+<script>
+  /* 单一色阶来源：改 data-util，配色自动跟着变。
+     阈值与图例一一对应，避免手写颜色时两处漂移。 */
+  const SCALE = [
+    { min: 85, cls: 'h4' },
+    { min: 65, cls: 'h3' },
+    { min: 45, cls: 'h2' },
+    { min: 25, cls: 'h1' },
+    { min: 0,  cls: 'h0' },
+  ];
+
+  const ALL = SCALE.map((s) => s.cls);
+
+  for (const el of document.querySelectorAll('[data-util]')) {
+    const util = Number(el.dataset.util);
+    el.classList.remove(...ALL);
+    const hit = SCALE.find((s) => util >= s.min) || SCALE[SCALE.length - 1];
+    el.classList.add(hit.cls);
+  }
+</script>
+</body>
+</html>

@@ -10,6 +10,9 @@
   接口与部署见 [observability.md](https://github.com/rvbench/rvbench/blob/main/docs/observability.md)。
 
 - `dashboard.html`：现有 K3 监控页面，单文件、零构建依赖。
+- `design/k3-bottleneck-heatmap.html`：任务详情页的方案 B 实现，K3 精简框图叠加热力色，
+  单文件、零构建依赖，支持窄屏回流。配色由 `data-util` 驱动（JS 按阈值加 `h0`–`h4` 类），
+  改数值即改热度，不需手改颜色。
 - `design/k3-evald-specs.html`：原服务规格设计稿，作为历史设计参考。
 
 页面可直接在浏览器打开。Prometheus 地址通过 `?prom=<url>` 覆盖，沿用既有 CORS 和 localStorage 配置。平台 API 与队列属于 Rust runtime/backends。
