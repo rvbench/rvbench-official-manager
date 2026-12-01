@@ -24,10 +24,10 @@ pub async fn derive(
     let sub_db = sub.to_string();
     if let Ok(grants) = state.db.call(move |c| store::grants_for(c, &sub_db)).await {
         for g in grants {
-            if let Some(role) = Role::from_grant(&g) {
-                if !roles.contains(&role) {
-                    roles.push(role);
-                }
+            if let Some(role) = Role::from_grant(&g)
+                && !roles.contains(&role)
+            {
+                roles.push(role);
             }
         }
     }

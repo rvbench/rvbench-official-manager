@@ -106,7 +106,7 @@ async fn establish(
     if early {
         roles.push("early_access");
     }
-    if m.auth.admins.iter().any(|a| *a == user.sub) {
+    if m.auth.admins.contains(&user.sub) {
         roles.push("admin");
     }
     let token = session::generate();
@@ -663,7 +663,7 @@ async fn me_delete(
         return Err(AuthError::bad("confirm_login must match the current login"));
     }
     let config_others = m.auth.admins.iter().filter(|a| **a != p.sub).count();
-    let db_admins = m.auth.db.call(|c| store::admin_grant_subs(c)).await?;
+    let db_admins = m.auth.db.call(store::admin_grant_subs).await?;
     let db_others = db_admins.iter().filter(|s| **s != p.sub).count();
     if config_others == 0 && db_others == 0 {
         return Err(AuthError::conflict(
@@ -828,7 +828,7 @@ async fn user_roles_patch(
     // config-listed sub keeps admin regardless, but the console must still
     // refuse to "remove" the sole admin rather than pretend it worked.
     let config_others = m.auth.admins.iter().filter(|a| **a != sub).count();
-    let db_admins = m.auth.db.call(|c| store::admin_grant_subs(c)).await?;
+    let db_admins = m.auth.db.call(store::admin_grant_subs).await?;
     let db_others = db_admins.iter().filter(|s| **s != sub).count();
     if config_others == 0 && db_others == 0 && revoke.iter().any(|r| r == "admin") {
         return Err(AuthError::conflict("cannot revoke the last admin"));

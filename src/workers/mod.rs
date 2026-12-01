@@ -24,15 +24,19 @@ pub struct WorkerRegistry {
 }
 impl Clone for WorkerRegistry {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 impl WorkerRegistry {
-    pub async fn load(db: &AuthDb, bootstrap: Vec<migrate::BootstrapToken>) -> anyhow::Result<Self> {
+    pub async fn load(
+        db: &AuthDb,
+        bootstrap: Vec<migrate::BootstrapToken>,
+    ) -> anyhow::Result<Self> {
         let mut records = db
             .call(|c| {
-                store::list_workers(c)
-                    .map_err(|e| super::auth::AuthError::internal(e.to_string()))
+                store::list_workers(c).map_err(|e| super::auth::AuthError::internal(e.to_string()))
             })
             .await
             .map_err(|e| anyhow::anyhow!(e.message))?;
@@ -42,7 +46,10 @@ impl WorkerRegistry {
                 records.push(b);
             }
         }
-        let map = records.into_iter().map(|r| (r.worker_id.clone(), r)).collect();
+        let map = records
+            .into_iter()
+            .map(|r| (r.worker_id.clone(), r))
+            .collect();
         Ok(Self {
             inner: std::sync::Arc::new(RwLock::new(map)),
         })

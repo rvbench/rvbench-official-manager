@@ -383,7 +383,7 @@ impl AuthState {
         }
         let sha = session::sha256_hex(&token);
         let web_ttl = self.config.session_ttl();
-        let Some((session_row, principal_row)) = self
+        let (session_row, principal_row) = self
             .db
             .call(move |c| {
                 let now = rvbench_protocol::seconds();
@@ -401,10 +401,7 @@ impl AuthState {
             })
             .await
             .ok()
-            .flatten()
-        else {
-            return None;
-        };
+            .flatten()?;
         let (roles, stale) = role::derive(
             self,
             &principal_row.sub,

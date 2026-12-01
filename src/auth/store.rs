@@ -78,7 +78,7 @@ impl AuthDb {
             f(&c)
         })
         .await
-        .map_err(|e| AuthError::internal(e))?
+        .map_err(AuthError::internal)?
     }
     /// Drops login states an hour past expiry; run at startup and hourly (design D9).
     pub fn cleanup_sync(&self, now: f64) -> usize {
@@ -232,6 +232,7 @@ pub fn tombstone_principal(
         .ok_or_else(|| AuthError::internal("tombstone lost the row"))
         .map(Some)
 }
+#[allow(clippy::too_many_arguments)]
 pub fn insert_session(
     c: &Connection,
     token_sha256: &str,
@@ -583,6 +584,7 @@ pub fn state_consume(
     Ok(row)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn audit_append(
     c: &Connection,
     now: f64,

@@ -1,6 +1,6 @@
 //! Append-only audit trail; never records tokens or request bodies (design D11).
-use super::store;
 use super::AuthState;
+use super::store;
 use serde_json::Value;
 
 pub async fn record(

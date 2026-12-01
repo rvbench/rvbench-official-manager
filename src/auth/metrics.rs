@@ -1,6 +1,6 @@
 //! auth_would_deny / auth_denied counters (plan M2, risk #3).
-use std::sync::atomic::{AtomicU64, Ordering};
 use super::Permission;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct AuthMetrics {
     would_deny: Vec<AtomicU64>,
@@ -16,7 +16,10 @@ impl Default for AuthMetrics {
 }
 impl AuthMetrics {
     pub fn would_deny(&self, permission: Permission) {
-        let i = Permission::ALL.iter().position(|p| *p == permission).unwrap_or(0);
+        let i = Permission::ALL
+            .iter()
+            .position(|p| *p == permission)
+            .unwrap_or(0);
         self.would_deny[i].fetch_add(1, Ordering::Relaxed);
     }
     pub fn denied(&self) {

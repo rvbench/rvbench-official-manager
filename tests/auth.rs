@@ -9,7 +9,7 @@ use std::time::Duration;
 fn static_config(mode: AuthMode) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
-        data_dir: std::env::temp_dir().into(),
+        data_dir: std::env::temp_dir(),
         victoriametrics: None,
         worker_tokens: Vec::new(),
         auth: Some(AuthConfig {

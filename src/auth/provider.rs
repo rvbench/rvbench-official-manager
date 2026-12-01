@@ -25,6 +25,12 @@ impl Pkce {
             .encode(Sha256::digest(self.verifier.as_bytes()))
     }
 }
+/// Fresh random verifier; same semantics as `Pkce::new()` (clippy::new_without_default).
+impl Default for Pkce {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ProviderUser {
     pub sub: String,

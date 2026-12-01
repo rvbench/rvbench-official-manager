@@ -249,16 +249,16 @@ pub fn take_claim_token(c: &Connection, code: &str, now: f64) -> rusqlite::Resul
     Ok(row.flatten())
 }
 pub fn expire_claims(c: &Connection, now: f64) -> rusqlite::Result<usize> {
-    Ok(c.execute(
+    c.execute(
         "UPDATE worker_claims SET status='expired' WHERE status='pending' AND expires_at < ?1",
         params![now],
-    )?)
+    )
 }
 pub fn cleanup_claims(c: &Connection, now: f64) -> rusqlite::Result<usize> {
-    Ok(c.execute(
+    c.execute(
         "DELETE FROM worker_claims WHERE expires_at < ?1 - 86400.0",
         params![now],
-    )?)
+    )
 }
 fn claim_row(r: &rusqlite::Row) -> rusqlite::Result<ClaimRow> {
     let kinds: String = r.get("kinds_json")?;

@@ -1,7 +1,7 @@
 //! GitHub OAuth2 adapter: authorize / exchange / userinfo / teams (design §4.1).
 //! Base URLs are fields so tests can point the adapter at a local mock.
-use super::provider::{BoxFut, IdentityProvider, Membership, Pkce, ProviderUser};
 use super::error::AuthError;
+use super::provider::{BoxFut, IdentityProvider, Membership, Pkce, ProviderUser};
 use serde_json::Value;
 
 pub struct Github {
@@ -15,7 +15,10 @@ pub struct Github {
 }
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 fn http() -> reqwest::Client {
-    reqwest::Client::builder().timeout(TIMEOUT).build().unwrap_or_default()
+    reqwest::Client::builder()
+        .timeout(TIMEOUT)
+        .build()
+        .unwrap_or_default()
 }
 fn map_error(e: reqwest::Error) -> AuthError {
     AuthError::provider_unavailable(format!("github request failed: {e}"))
@@ -45,7 +48,9 @@ impl Github {
             reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                 Err(AuthError::grant_invalid("github rejected the token"))
             }
-            s => Err(AuthError::provider_unavailable(format!("github returned {s}"))),
+            s => Err(AuthError::provider_unavailable(format!(
+                "github returned {s}"
+            ))),
         }
     }
 }
@@ -66,9 +71,17 @@ impl IdentityProvider for Github {
             pkce.challenge()
         )
     }
-    fn exchange_code(&self, code: String, pkce: Pkce, redirect_uri: String) -> BoxFut<Result<String, AuthError>> {
-        let (url, id, secret) =
-            (self.token_base.clone(), self.client_id.clone(), self.client_secret.clone());
+    fn exchange_code(
+        &self,
+        code: String,
+        pkce: Pkce,
+        redirect_uri: String,
+    ) -> BoxFut<Result<String, AuthError>> {
+        let (url, id, secret) = (
+            self.token_base.clone(),
+            self.client_id.clone(),
+            self.client_secret.clone(),
+        );
         Box::pin(async move {
             let r = http()
                 .post(url)
@@ -98,9 +111,9 @@ impl IdentityProvider for Github {
         let url = format!("{}/user", self.api_base);
         Box::pin(async move {
             let v = Self::get_json(url, &token).await?;
-            let id = v["id"]
-                .as_u64()
-                .ok_or_else(|| AuthError::provider_unavailable("github userinfo missing numeric id"))?;
+            let id = v["id"].as_u64().ok_or_else(|| {
+                AuthError::provider_unavailable("github userinfo missing numeric id")
+            })?;
             Ok(ProviderUser {
                 sub: format!("github:{id}"),
                 login: v["login"].as_str().unwrap_or_default().to_string(),
@@ -110,16 +123,30 @@ impl IdentityProvider for Github {
             })
         })
     }
-    fn team_membership(&self, token: Option<String>, _login: String) -> BoxFut<Result<Membership, AuthError>> {
+    fn team_membership(
+        &self,
+        token: Option<String>,
+        _login: String,
+    ) -> BoxFut<Result<Membership, AuthError>> {
         let Some(token) = token else {
-            return Box::pin(async { Err(AuthError::provider_unavailable("no provider token for team lookup")) });
+            return Box::pin(async {
+                Err(AuthError::provider_unavailable(
+                    "no provider token for team lookup",
+                ))
+            });
         };
         let url_base = self.api_base.clone();
         let (org, team) = (self.org.clone(), self.team_slug.clone());
         Box::pin(async move {
             for page in 1..=5 {
-                let v = Self::get_json(format!("{url_base}/user/teams?per_page=100&page={page}"), &token).await?;
-                let Some(teams) = v.as_array() else { return Ok(Membership::Absent) };
+                let v = Self::get_json(
+                    format!("{url_base}/user/teams?per_page=100&page={page}"),
+                    &token,
+                )
+                .await?;
+                let Some(teams) = v.as_array() else {
+                    return Ok(Membership::Absent);
+                };
                 for t in teams {
                     if t["org"]["login"].as_str() == Some(org.as_str())
                         && t["slug"].as_str() == Some(team.as_str())
@@ -143,7 +170,9 @@ impl IdentityProvider for Github {
 pub fn urlencode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect()
@@ -152,13 +181,22 @@ pub fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{Json, Router, extract::Query, routing::{get, post}};
+    use axum::{
+        Json, Router,
+        extract::Query,
+        routing::{get, post},
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
     #[test]
     fn authorize_url_carries_scope_state_and_pkce() {
-        let g = Github::new("cid", "secret".into(), "rvbench".into(), "earlyaccessdevelopers".into());
+        let g = Github::new(
+            "cid",
+            "secret".into(),
+            "rvbench".into(),
+            "earlyaccessdevelopers".into(),
+        );
         let pkce = Pkce::new();
         let url = g.authorize_url("st-ate", &pkce, "https://rvbench.hk.c4y.dev/auth/callback");
         assert!(url.starts_with("https://github.com/login/oauth/authorize?"));
@@ -198,26 +236,49 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(axum::serve(listener, app).into_future());
-        let mut g = Github::new("cid", "secret".into(), "rvbench".into(), "earlyaccessdevelopers".into());
+        let mut g = Github::new(
+            "cid",
+            "secret".into(),
+            "rvbench".into(),
+            "earlyaccessdevelopers".into(),
+        );
         g.token_base = format!("{base}/login/oauth/access_token");
         g.api_base = base.clone();
-        let token = g.exchange_code("the-code".into(), Pkce::new(), "https://example/cb".into()).await.unwrap();
+        let token = g
+            .exchange_code("the-code".into(), Pkce::new(), "https://example/cb".into())
+            .await
+            .unwrap();
         assert_eq!(token, "gho_ok");
         let user = g.userinfo(token.clone()).await.unwrap();
         assert_eq!(user.sub, "github:1234567");
         assert_eq!(user.login, "c4y");
-        assert_eq!(g.team_membership(Some(token), "c4y".into()).await.unwrap(), Membership::Active);
-        assert_eq!(g.team_membership(None, "c4y".into()).await.unwrap_err().code, "provider_unavailable");
+        assert_eq!(
+            g.team_membership(Some(token), "c4y".into()).await.unwrap(),
+            Membership::Active
+        );
+        assert_eq!(
+            g.team_membership(None, "c4y".into())
+                .await
+                .unwrap_err()
+                .code,
+            "provider_unavailable"
+        );
     }
 
     #[tokio::test]
     async fn provider_5xx_and_rejection_map_to_contract_errors() {
         let down_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let down_base = format!("http://{}", down_listener.local_addr().unwrap());
-        tokio::spawn(axum::serve(
-            down_listener,
-            Router::new().route("/user", get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR })),
-        ).into_future());
+        tokio::spawn(
+            axum::serve(
+                down_listener,
+                Router::new().route(
+                    "/user",
+                    get(|| async { axum::http::StatusCode::INTERNAL_SERVER_ERROR }),
+                ),
+            )
+            .into_future(),
+        );
         let mut g = Github::new("cid", "secret".into(), "rvbench".into(), "t".into());
         g.api_base = down_base;
         let down = g.userinfo("tok".into()).await.unwrap_err();
@@ -226,10 +287,16 @@ mod tests {
 
         let rejected_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let rejected_base = format!("http://{}", rejected_listener.local_addr().unwrap());
-        tokio::spawn(axum::serve(
-            rejected_listener,
-            Router::new().route("/user", get(|| async { axum::http::StatusCode::UNAUTHORIZED })),
-        ).into_future());
+        tokio::spawn(
+            axum::serve(
+                rejected_listener,
+                Router::new().route(
+                    "/user",
+                    get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+                ),
+            )
+            .into_future(),
+        );
         let mut g2 = Github::new("cid", "secret".into(), "rvbench".into(), "t".into());
         g2.api_base = rejected_base;
         let rejected = g2.userinfo("tok".into()).await.unwrap_err();
