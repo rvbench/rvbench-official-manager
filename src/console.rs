@@ -28,9 +28,51 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Runtime rows are a fixed three-way enum (plan N3); tilelang has no worker
-/// channel yet and stays unavailable until one registers.
-const RUNTIMES: [&str; 3] = ["native-c", "triton", "tilelang"];
+/// The runtime-id axis of the capability matrix (PLAN §9.2 C3): rows are wire
+/// runtime ids, not `KernelImplementation` names. `llvm` is the target
+/// spelling of both the old `native-c` implementation and the old
+/// `spacemit-ep` runtime id; `tilelang` was implementation-axis only and is
+/// dropped with C4 (C4 deletes the alias table in `canonical_runtime`, not
+/// this constant).
+const RUNTIMES: [&str; 2] = ["llvm", "triton"];
+
+/// Board cards the console has a dedicated presentation for. This is a display
+/// seed, **not** an admission whitelist: any backend string a worker registers
+/// is rendered, an unknown value verbatim plus a "未知芯片" marker (PLAN §9.1
+/// 方案 B / §14). It also seeds the matrix so a fresh manager still renders the
+/// familiar grid (C2: the frontend only pads these known columns).
+const KNOWN_BACKENDS: &[&str] = &["k1", "k3"];
+
+/// Whether the console ships a dedicated card for this backend. String-only on
+/// purpose: it keeps compiling when `BackendId` becomes a string newtype
+/// (ADR 0001) and never doubles as an admission gate.
+fn backend_known(backend: &str) -> bool {
+    KNOWN_BACKENDS.contains(&backend)
+}
+
+/// Display label: the wire value verbatim, annotated only when the console has
+/// no dedicated card for it. Never panics and never falls back to another chip.
+fn backend_label(backend: &str) -> String {
+    if backend_known(backend) {
+        backend.to_string()
+    } else {
+        format!("{backend}（未知芯片）")
+    }
+}
+
+/// Capability-matrix columns: the known display seed plus every backend present
+/// in the projection (PLAN §14: the matrix must not stop at two hardcoded
+/// rows). Data-driven, so a new vendor appears as soon as its worker registers;
+/// unknown strings are appended verbatim, never matched against the wire enum.
+fn backend_columns<'a>(registered: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut columns: Vec<String> = KNOWN_BACKENDS.iter().map(|b| b.to_string()).collect();
+    for backend in registered {
+        if !columns.iter().any(|column| column == backend) {
+            columns.push(backend.to_string());
+        }
+    }
+    columns
+}
 
 /// User-independent bootstrap blocks, cached 2s (plan §7 risk table). The cache
 /// never contains per-user data: me/nav are computed on every request. It lives
@@ -243,8 +285,9 @@ struct FacilityAgg {
 }
 
 /// Aggregates the projection by backend. Only backends with at least one
-/// registered worker appear (C2: the enum stays k3/k1; the frontend pads the
-/// missing boards with gray cards). Online excludes revoked records and
+/// registered worker appear; the row keeps the wire value verbatim and adds a
+/// display `label` (unknown chips are annotated instead of dropped or
+/// defaulted — PLAN §9.1 方案 B). Online excludes revoked records and
 /// heartbeats older than 30s; ready additionally requires not drained, the
 /// worker-declared ready bit and a free capacity slot.
 fn facilities_rows(
@@ -300,6 +343,8 @@ fn facilities_rows(
             .map(|(backend, g)| {
                 json!({
                     "backend": backend,
+                    "known": backend_known(&backend),
+                    "label": backend_label(&backend),
                     "online": g.online,
                     "ready": g.ready,
                     "capacity": g.capacity,
@@ -333,11 +378,14 @@ fn capabilities_view(
     revoked: &BTreeSet<String>,
     token_channel: bool,
 ) -> Value {
-    // C2: the matrix always lists the full k1/k3 grid so the console renders
-    // every runtime row even with zero registrations (all false + reason).
-    let backends = ["k1", "k3"];
+    // Columns are data-driven (PLAN §14 / §9.1 方案 B): the known display seed
+    // keeps rendering the familiar grid even with zero registrations (C2, all
+    // false + reason), and every registered backend is appended as-is. Unknown
+    // chips are labelled, never rejected or expanded by a match on the wire enum.
+    let backends = backend_columns(workers.iter().map(|w| w.worker.backend.as_str()));
     let mut items = Vec::new();
     for backend in backends {
+        let backend = backend.as_str();
         let online: Vec<&ObservedWorker> = workers
             .iter()
             .filter(|w| {
@@ -367,6 +415,8 @@ fn capabilities_view(
             items.push(json!({
                 "runtime": runtime,
                 "backend": backend,
+                "known": backend_known(backend),
+                "label": backend_label(backend),
                 "available": available,
                 "reason": reason,
                 "dtypes": dtypes.into_iter().collect::<Vec<_>>(),
@@ -381,14 +431,47 @@ fn capabilities_view(
     })
 }
 
-/// Runtime declaration mapping, kept in lockstep with worker_supports_request:
-/// environment.implementations[name].ready == true declares a runtime with its
-/// ops/dtypes; a registration without that map only serves its backend's
-/// implicit runtime (native-c on k1, triton on k3).
+/// Runtime declaration mapping, kept in lockstep with worker_supports_request.
+/// The runtime-id axis is authoritative (PLAN §9.2 C3/C4): an explicit
+/// `runtimes[]` declaration matches by runtime id; a legacy
+/// `environment.implementations[name].ready == true` still declares a runtime
+/// under its implementation name until C4 deletes that axis; a registration
+/// with neither only serves its backend's implicit runtime (`llvm` on k1,
+/// `triton` on k3 — unknown backends get none). Everything here compares
+/// strings, never matches `BackendId`/`KernelImplementation`, so the module
+/// keeps compiling when Track B lands.
 fn runtime_dtypes(w: &ObservedWorker, runtime: &str) -> Option<Vec<String>> {
     let env = &w.worker.environment.additional_properties;
+    if let Some(declared) = w
+        .worker
+        .runtimes
+        .as_ref()
+        .filter(|runtimes| !runtimes.is_empty())
+    {
+        // New-style declaration: compare canonical runtime ids, so a worker
+        // still reporting the pre-C1 `spacemit-triton` lands on the `triton` row.
+        let decl = declared
+            .iter()
+            .find(|decl| canonical_runtime(decl.id.as_str()) == runtime)?;
+        if !decl.ready {
+            return None;
+        }
+        return Some(
+            decl.dtypes
+                .iter()
+                .map(|dtype| dtype.as_str().to_string())
+                .collect(),
+        );
+    }
     if let Some(modes) = env.get("implementations").and_then(Value::as_object) {
-        let capability = modes.get(runtime)?;
+        // Legacy implementation axis (C4 removes it): accept the runtime id as
+        // the key, or its historical implementation name.
+        let capability = modes.get(runtime).or_else(|| {
+            modes
+                .iter()
+                .find(|(key, _)| canonical_runtime(key.as_str()) == runtime)
+                .map(|(_, capability)| capability)
+        })?;
         if capability.get("ready") != Some(&json!(true)) {
             return None;
         }
@@ -399,10 +482,35 @@ fn runtime_dtypes(w: &ObservedWorker, runtime: &str) -> Option<Vec<String>> {
                 .unwrap_or_default(),
         );
     }
-    if runtime != default_implementation(&w.worker.backend).as_str() {
+    // Oldest registrations: exactly one implicit runtime, derived from the
+    // backend string. `None` for an unknown backend means "serves nothing
+    // implicitly" — an explicit failure, never a silent fallback to k3.
+    if implicit_runtime_of_backend(w.worker.backend.as_str()) != Some(runtime) {
         return None;
     }
     Some(env.get("dtypes").map(string_values).unwrap_or_default())
+}
+
+/// One-way mapping from legacy implementation/runtime spellings onto the
+/// runtime-id axis (PLAN §9.2 C1). Delete together with C4: the target state has
+/// no aliases.
+fn canonical_runtime(id: &str) -> &str {
+    match id {
+        "native-c" | "spacemit-ep" => "llvm",
+        "spacemit-triton" => "triton",
+        other => other,
+    }
+}
+
+/// The implicit runtime a legacy registration serves, on the runtime-id axis
+/// (C1 renames `spacemit-ep` to `llvm`). Unknown backends declare nothing and
+/// get no implicit runtime: no fallback, no panic (PLAN §9.1 方案 B).
+fn implicit_runtime_of_backend(backend: &str) -> Option<&'static str> {
+    match backend {
+        "k1" => Some("llvm"),
+        "k3" => Some("triton"),
+        _ => None,
+    }
 }
 
 fn string_values(v: &Value) -> Vec<String> {
@@ -531,7 +639,7 @@ const FEATURES: &[FeatureRow] = &[
         name: "多板卡支持",
         area: "设施",
         status: "planned",
-        note: "XiangShan/Ruyi/XuanTie 等待 worker 注册后扩 BackendId",
+        note: "XiangShan/Ruyi/XuanTie 注册后自动进入后端列表（数据驱动）",
         doc: "",
     },
 ];
@@ -832,6 +940,8 @@ mod tests {
         let rows = rows.as_array().unwrap();
         assert_eq!(rows.len(), 2, "one row per backend with registered workers");
         let k3 = rows.iter().find(|r| r["backend"] == "k3").unwrap();
+        assert_eq!(k3["known"], true, "k3 is a known board card");
+        assert_eq!(k3["label"], "k3", "known backends render verbatim");
         assert_eq!(k3["online"], 2);
         assert_eq!(k3["ready"], 1, "w-a ready, drained w-b is not");
         assert_eq!(k3["capacity"], 3);
@@ -874,7 +984,7 @@ mod tests {
         let view = capabilities_view(&[legacy_k3, k1], &BTreeSet::new(), true);
         assert_eq!(view["worker_auth"], "token");
         let items = view["items"].as_array().unwrap();
-        assert_eq!(items.len(), 6, "3 runtimes x 2 backends");
+        assert_eq!(items.len(), 4, "2 runtime ids x 2 backends");
         let find = |runtime: &str, backend: &str| {
             items
                 .iter()
@@ -882,19 +992,23 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        // Legacy k3 registration: implicit runtime is triton, never native-c.
+        // Legacy k3 registration: implicit runtime is triton, never llvm.
         let t = find("triton", "k3");
         assert_eq!(t["available"], true);
         assert_eq!(t["dtypes"], json!(["float32"]));
         assert_eq!(t["kinds"], json!(["func", "performance"]));
         assert!(t["reason"].is_null());
-        assert_eq!(find("native-c", "k3")["available"], false);
-        // k1: declared native-c, triton explicitly not ready, tilelang absent.
-        let n = find("native-c", "k1");
+        assert_eq!(find("llvm", "k3")["available"], false);
+        // k1: declared native-c (the pre-C4 name of llvm), triton not ready.
+        let n = find("llvm", "k1");
         assert_eq!(n["available"], true);
         assert_eq!(n["dtypes"], json!(["float16", "float32"]));
         assert_eq!(find("triton", "k1")["reason"], "无在线 worker 声明该运行时");
-        assert_eq!(find("tilelang", "k1")["available"], false);
+        // Every cell keeps the verbatim backend string plus a display marker.
+        for item in items {
+            assert_eq!(item["known"], true);
+            assert_eq!(item["label"], item["backend"]);
+        }
         assert_eq!(
             capabilities_view(&[], &BTreeSet::new(), false)["worker_auth"],
             "open"
@@ -914,10 +1028,111 @@ mod tests {
         );
         let view = capabilities_view(&[offline], &BTreeSet::new(), false);
         let item = &view["items"][0];
-        assert_eq!(item["runtime"], "native-c");
+        assert_eq!(item["runtime"], "llvm");
+        assert_eq!(item["backend"], "k1");
+        assert_eq!(item["known"], true);
         assert_eq!(item["available"], false);
         assert_eq!(item["reason"], "该后端暂无在线 worker");
         assert_eq!(item["dtypes"], json!([]));
+    }
+
+    #[test]
+    fn backend_columns_are_data_driven_and_unknown_values_are_marked() {
+        // The known display seed still renders the familiar grid with no data.
+        assert_eq!(
+            backend_columns(std::iter::empty::<&str>()),
+            vec!["k1".to_string(), "k3".to_string()]
+        );
+        // A backend that registered later is appended verbatim (deduped) with
+        // no code change and no panic, instead of being filtered by a whitelist.
+        assert_eq!(
+            backend_columns(["k1", "zhihe-a210", "k3", "zhihe-a210"].into_iter()),
+            vec!["k1".to_string(), "k3".to_string(), "zhihe-a210".to_string()]
+        );
+        // Display: raw value + marker for an unknown chip, clean for k1/k3.
+        assert!(backend_known("k1") && backend_known("k3"));
+        assert_eq!(backend_label("k3"), "k3");
+        assert!(!backend_known("zhihe-a210"));
+        assert_eq!(backend_label("zhihe-a210"), "zhihe-a210（未知芯片）");
+        assert_eq!(backend_label("sophgo-sg2044"), "sophgo-sg2044（未知芯片）");
+    }
+
+    #[test]
+    fn runtime_axis_never_falls_back_for_an_unknown_backend() {
+        // Old spellings fold onto the runtime-id axis (C1); unknown ids stay
+        // verbatim, so nothing is silently substituted.
+        assert_eq!(canonical_runtime("native-c"), "llvm");
+        assert_eq!(canonical_runtime("spacemit-ep"), "llvm");
+        assert_eq!(canonical_runtime("spacemit-triton"), "triton");
+        assert_eq!(canonical_runtime("triton"), "triton");
+        assert_eq!(canonical_runtime("zhihe-a210"), "zhihe-a210");
+        assert_eq!(implicit_runtime_of_backend("k1"), Some("llvm"));
+        assert_eq!(implicit_runtime_of_backend("k3"), Some("triton"));
+        // No implicit runtime for a chip the console does not know: explicit
+        // absence, never a fallback to k3 (PLAN 红线 6 / §9.1 方案 B).
+        assert_eq!(implicit_runtime_of_backend("zhihe-a210"), None);
+    }
+
+    #[test]
+    fn runtime_dtypes_prefer_declared_runtime_ids_then_legacy_axes() {
+        // New-style runtimes[] declaration: matched by runtime id (the old wire
+        // id is canonicalized), and it takes precedence over the legacy map.
+        let mut modern = worker(
+            "w-modern",
+            "k3",
+            1,
+            true,
+            false,
+            true,
+            json!({"ops":["add"],"dtypes":["float32"]}),
+        );
+        modern.worker.runtimes = Some(
+            serde_json::from_value(json!([{
+                "id": "spacemit-triton", "version": "0.3.0",
+                "source_kinds": ["triton"],
+                "entry": {"symbol": "candidate", "abi": "triton"},
+                "ops": ["add"], "dtypes": ["float16"],
+                "limits": {"max_source_bytes": 1048576}, "ready": true
+            }]))
+            .unwrap(),
+        );
+        assert_eq!(
+            runtime_dtypes(&modern, "triton"),
+            Some(vec!["float16".to_string()])
+        );
+        assert_eq!(runtime_dtypes(&modern, "llvm"), None);
+        // Legacy environment.implementations keys still match their old names.
+        let legacy = worker(
+            "w-legacy",
+            "k1",
+            1,
+            true,
+            false,
+            true,
+            json!({"implementations":{
+                "native-c": {"ready": true, "dtypes": ["float32"]}
+            }}),
+        );
+        assert_eq!(
+            runtime_dtypes(&legacy, "llvm"),
+            Some(vec!["float32".to_string()])
+        );
+        assert_eq!(runtime_dtypes(&legacy, "triton"), None);
+        // Oldest registrations: one implicit runtime from the backend string.
+        let implicit = worker(
+            "w-implicit",
+            "k3",
+            1,
+            true,
+            false,
+            true,
+            json!({"ops":["add"],"dtypes":["float32"]}),
+        );
+        assert_eq!(
+            runtime_dtypes(&implicit, "triton"),
+            Some(vec!["float32".to_string()])
+        );
+        assert_eq!(runtime_dtypes(&implicit, "llvm"), None);
     }
 
     #[test]

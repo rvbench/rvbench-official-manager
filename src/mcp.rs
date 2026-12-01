@@ -88,6 +88,18 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Response {
 // 工具定义
 // ---------------------------------------------------------------------------
 
+/// Backend identity is open (PLAN §9.1 方案 B / ADR 0001): `k1`/`k3` stay as
+/// historical values, new chips use `<vendor>-<chip>`. A closed `enum` would
+/// make new vendors unexpressible in the MCP surface (PLAN §14), so the schema
+/// declares the wire pattern plus examples instead of the two values.
+fn backend_schema() -> Value {
+    json!({
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9-]*$",
+        "examples": ["k1", "k3"]
+    })
+}
+
 fn tool_defs() -> Vec<Value> {
     vec![
         json!({
@@ -98,7 +110,7 @@ fn tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "op": {"type": "string", "description": "只看这个算子"},
-                    "backend": {"type": "string", "enum": ["k1", "k3"]}
+                    "backend": backend_schema()
                 }
             }
         }),
@@ -115,7 +127,7 @@ fn tool_defs() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "backend": {"type": "string", "enum": ["k1", "k3"]},
+                    "backend": backend_schema(),
                     "kind": {"type": "string", "enum": ["correctness", "performance"]},
                     "op": {"type": "string"},
                     "shape": {"type": "array", "items": {"type": "integer"}},
@@ -164,7 +176,7 @@ fn tool_defs() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "op": {"type": "string"},
-                    "backend": {"type": "string", "enum": ["k1", "k3"]},
+                    "backend": backend_schema(),
                     "state": {"type": "string",
                         "enum": ["queued", "running", "done", "failed", "timeout", "canceled"]},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100}

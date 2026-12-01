@@ -9,7 +9,11 @@ fn registration() -> WorkerRegistration {
 }
 #[tokio::test]
 async fn claims_match_implementation_capabilities_on_either_hardware() {
-    for hardware in [BackendId::K1, BackendId::K3] {
+    // Data-driven backend values (PLAN §9.1 方案 B): deserialize from the wire
+    // string instead of naming enum variants, so this test still compiles when
+    // `BackendId` becomes a string newtype.
+    for backend in ["k1", "k3"] {
+        let backend: BackendId = serde_json::from_value(json!(backend)).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let m = Manager::open(Config {
             victoriametrics: None,
@@ -21,7 +25,7 @@ async fn claims_match_implementation_capabilities_on_either_hardware() {
         .await
         .unwrap();
         let mut c = registration();
-        c.backend = hardware.clone();
+        c.backend = backend.clone();
         c.environment = serde_json::from_value(json!({"implementations":{
             "native-c":{"ready":true,"ops":["add"],"dtypes":["float32"]},
             "triton":{"ready":false,"ops":["add"],"dtypes":["float32","float16"]}
@@ -37,7 +41,7 @@ async fn claims_match_implementation_capabilities_on_either_hardware() {
         .unwrap();
         m.register(t.clone()).await.unwrap();
         let mut r = request();
-        r.backend = hardware;
+        r.backend = backend;
         r.implementation = Some(KernelImplementation::Triton);
         r.dtype = JobRequestDtype::Float16;
         let triton_job = m.submit(r.clone(), None).await.unwrap();
@@ -63,8 +67,8 @@ async fn atomic_claims_fencing_replays_and_durable_results() {
     let temp = tempfile::tempdir().unwrap();
     let config = Config {
         victoriametrics: None,
-            auth: None,
-            worker_tokens: Vec::new(),
+        auth: None,
+        worker_tokens: Vec::new(),
         listen: "127.0.0.1:0".into(),
         data_dir: temp.path().into(),
     };
@@ -176,8 +180,8 @@ async fn unauthenticated_http_validates_contract_and_role_matching() {
     let temp = tempfile::tempdir().unwrap();
     let m = Manager::open(Config {
         victoriametrics: None,
-            auth: None,
-            worker_tokens: Vec::new(),
+        auth: None,
+        worker_tokens: Vec::new(),
         listen: "127.0.0.1:0".into(),
         data_dir: temp.path().into(),
     })

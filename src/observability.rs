@@ -606,8 +606,12 @@ fn expression(q: &RangeQuery) -> (String, String, String) {
                 "8|9|1[0-5]"
             };
             (
+                // The board identity is open (PLAN §14 / Track B): never pin
+                // `backend="k3"`. Match any non-empty backend label instead;
+                // dashboards that need one board substitute their own variable
+                // when issuing the query.
                 format!(
-                    "100*(1-avg by(board_id)(rate(node_cpu_seconds_total{{{node},backend=\"k3\",mode=\"idle\",cpu=~\"{cpu}\"}}[2m])))"
+                    "100*(1-avg by(board_id)(rate(node_cpu_seconds_total{{{node},backend=~\".+\",mode=\"idle\",cpu=~\"{cpu}\"}}[2m])))"
                 ),
                 format!("node_cpu_seconds_total{{{node},mode=\"idle\"}}"),
                 "%",
@@ -766,6 +770,34 @@ mod tests {
         assert_eq!(h.targets_up, Some(1));
         validate("CollectionHealth", &json!(h)).unwrap();
     }
+    #[test]
+    fn board_metrics_never_pin_one_backend_identity() {
+        let query = |metric_id: &str| RangeQuery {
+            board_id: None,
+            end: 120.,
+            metric_id: serde_json::from_value(json!(metric_id)).unwrap(),
+            start: 60.,
+            step_seconds: 30,
+            worker_id: None,
+        };
+        // x100/a100 CPU series are board metrics, not k3-only: the backend
+        // label is dynamic data, never a fixed identity (PLAN §14 / Track B).
+        for metric_id in ["x100_cpu_percent", "a100_cpu_percent"] {
+            let (expr, _, _) = expression(&query(metric_id));
+            assert!(
+                !expr.contains("backend=\"k3\""),
+                "{metric_id} must not pin a backend: {expr}"
+            );
+            assert!(
+                expr.contains("backend=~\".+\""),
+                "{metric_id} must match the dynamic backend label: {expr}"
+            );
+        }
+        // Metrics outside the cluster split keep their existing shape.
+        let (expr, _, _) = expression(&query("cpu_percent"));
+        assert!(!expr.contains("backend="), "cpu_percent: {expr}");
+    }
+
     #[test]
     fn missing_and_nonfinite_points_stay_gaps() {
         let p = grid_points(&json!([[30, "1"], [90, "NaN"], [120, "0"]]), 30., 120., 30);

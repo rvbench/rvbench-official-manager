@@ -23,7 +23,7 @@ fn static_user(
 fn config(mode: AuthMode) -> Config {
     Config {
         listen: "127.0.0.1:0".into(),
-        data_dir: std::env::temp_dir().into(),
+        data_dir: std::env::temp_dir(),
         victoriametrics: None,
         worker_tokens: Vec::new(),
         auth: Some(AuthConfig {
@@ -402,6 +402,42 @@ async fn w2_claim_flow_delivers_the_token_exactly_once() {
         .await
         .unwrap();
     assert_eq!(r.status(), 503);
+}
+
+#[tokio::test]
+async fn w2b_claim_accepts_an_open_backend_list() {
+    let (_t, base) = start(AuthMode::Enforce).await;
+    let c = client();
+    // A vendor backend that predates the wire enum still starts the claim flow:
+    // the gate is data-driven, not a k1/k3 whitelist (PLAN §9.1 方案 B / §14).
+    let r = c
+        .post(format!("{base}/cluster/workers/claim"))
+        .json(&json!({
+            "worker_id": "a210-1", "board_id": "A210-1",
+            "backend": "zhihe-a210", "kinds": ["correctness"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "unknown backend must not be rejected");
+    let begin: Value = r.json().await.unwrap();
+    assert!(
+        begin["device_code"].as_str().is_some_and(|d| !d.is_empty()),
+        "claim must issue a device code: {begin}"
+    );
+    assert!(begin["code"].is_string());
+
+    // An empty backend is still an explicit 400 — no silent default to k3.
+    let r = c
+        .post(format!("{base}/cluster/workers/claim"))
+        .json(&json!({
+            "worker_id": "empty-1", "board_id": "B",
+            "backend": "", "kinds": ["func"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "empty backend is invalid, not defaulted");
 }
 
 #[tokio::test]

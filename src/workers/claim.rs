@@ -3,8 +3,8 @@
 //! approving session, never from the claim request (design §2).
 use super::store::{self, ClaimRow, WorkerRecord};
 use super::token as worker_token;
-use crate::auth::{AuthError, AuthMode, Principal};
 use crate::Manager;
+use crate::auth::{AuthError, AuthMode, Principal};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -12,6 +12,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// Backends this manager explicitly refuses to admit. Empty on purpose: the
+/// backend identity is open (PLAN §9.1 方案 B / ADR 0001), so any non-empty
+/// value a vendor registers is claimable. The table only exists so an operator
+/// can blacklist a known-bad identifier without shipping new code.
+const REJECTED_BACKENDS: &[&str] = &[];
+
+/// Data-driven claim gate (PLAN §14): never a closed whitelist. Empty values
+/// and entries of the explicit reject table fail; everything else is admitted.
+/// The final shape of the value is the wire schema's job at registration time,
+/// not this pre-registration endpoint's.
+fn backend_admitted(backend: &str) -> bool {
+    backend_admitted_with(backend, REJECTED_BACKENDS)
+}
+
+fn backend_admitted_with(backend: &str, rejected: &[&str]) -> bool {
+    !backend.is_empty() && !rejected.contains(&backend)
+}
 
 pub fn router() -> Router<Arc<Manager>> {
     Router::new()
@@ -58,16 +76,24 @@ pub(crate) async fn begin(
     let backend = body["backend"].as_str().unwrap_or_default().to_string();
     let kinds: Vec<String> = body["kinds"]
         .as_array()
-        .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|k| k.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     if worker_id.is_empty()
         || worker_id.len() > 64
-        || !worker_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !worker_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         || board_id.is_empty()
         || board_id.len() > 64
-        || !["k1", "k3"].contains(&backend.as_str())
+        || !backend_admitted(&backend)
         || kinds.is_empty()
-        || kinds.iter().any(|k| !["func", "correctness", "performance"].contains(&k.as_str()))
+        || kinds
+            .iter()
+            .any(|k| !["func", "correctness", "performance"].contains(&k.as_str()))
     {
         return Err(AuthError::bad("invalid claim request"));
     }
@@ -85,7 +111,11 @@ pub(crate) async fn begin(
         })
         .await?;
     if taken {
-        return Err(AuthError::new(StatusCode::CONFLICT, "conflict", "worker_id already in use"));
+        return Err(AuthError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "worker_id already in use",
+        ));
     }
     if pending_count >= 20 {
         return Err(AuthError::rate_limited());
@@ -118,7 +148,9 @@ pub(crate) async fn begin(
         board_id,
         backend,
         kinds,
-        environment: body["environment"].as_object().map(|o| Value::Object(o.clone())),
+        environment: body["environment"]
+            .as_object()
+            .map(|o| Value::Object(o.clone())),
         source_ip: Some(ip),
         created_at: now,
         expires_at: now + 600.0,
@@ -159,16 +191,10 @@ pub(crate) async fn poll(
         return Err(AuthError::missing());
     };
     match row.status.as_str() {
-        "pending" if row.expires_at > now => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({"status": "pending"})),
-        )
-            .into_response()),
-        "pending" => Ok((
-            StatusCode::GONE,
-            Json(json!({"status": "expired"})),
-        )
-            .into_response()),
+        "pending" if row.expires_at > now => {
+            Ok((StatusCode::ACCEPTED, Json(json!({"status": "pending"}))).into_response())
+        }
+        "pending" => Ok((StatusCode::GONE, Json(json!({"status": "expired"}))).into_response()),
         "denied" => Ok((StatusCode::GONE, Json(json!({"status": "denied"}))).into_response()),
         "approved" => {
             // The token leaves exactly once; later polls are 410.
@@ -187,11 +213,7 @@ pub(crate) async fn poll(
                     "worker_id": row.worker_id,
                 }))
                 .into_response()),
-                None => Ok((
-                    StatusCode::GONE,
-                    Json(json!({"status": "denied"})),
-                )
-                    .into_response()),
+                None => Ok((StatusCode::GONE, Json(json!({"status": "denied"}))).into_response()),
             }
         }
         _ => Ok((StatusCode::GONE, Json(json!({"status": "expired"}))).into_response()),
@@ -213,7 +235,9 @@ pub(crate) async fn list_claims(
         .db
         .call(move |c| store::list_pending_claims(c, now).map_err(AuthError::internal))
         .await?;
-    Ok(Json(json!({"items": rows.iter().map(|r| r.to_view()).collect::<Vec<_>>()})))
+    Ok(Json(
+        json!({"items": rows.iter().map(|r| r.to_view()).collect::<Vec<_>>()}),
+    ))
 }
 
 pub(crate) async fn approve(
@@ -245,8 +269,16 @@ pub(crate) async fn approve(
     let Some(row) = row.filter(|r| r.status == "pending" && r.expires_at > now) else {
         return Err(AuthError::missing());
     };
-    if m.auth.workers.get(&row.worker_id).is_some_and(|r| r.status != "revoked") {
-        return Err(AuthError::new(StatusCode::CONFLICT, "conflict", "worker_id already in use"));
+    if m.auth
+        .workers
+        .get(&row.worker_id)
+        .is_some_and(|r| r.status != "revoked")
+    {
+        return Err(AuthError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "worker_id already in use",
+        ));
     }
     let plain = worker_token::generate();
     let record = WorkerRecord {
@@ -283,7 +315,11 @@ pub(crate) async fn approve(
         })
         .await?;
     if !won {
-        return Err(AuthError::new(StatusCode::CONFLICT, "conflict", "claim already handled"));
+        return Err(AuthError::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            "claim already handled",
+        ));
     }
     m.auth
         .db
@@ -315,10 +351,39 @@ pub(crate) async fn deny(
     let won = m
         .auth
         .db
-        .call(move |c| store::decide_claim(c, &code, "denied", None, None, now).map_err(AuthError::internal))
+        .call(move |c| {
+            store::decide_claim(c, &code, "denied", None, None, now).map_err(AuthError::internal)
+        })
         .await?;
     if !won {
         return Err(AuthError::missing());
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_backend_is_accepted_not_whitelisted() {
+        // k1/k3 keep working (compat for the historical values).
+        assert!(backend_admitted("k1"));
+        assert!(backend_admitted("k3"));
+        // A vendor backend that did not exist when this code was written is
+        // admitted without a code change (PLAN §9.1 方案 B / §14).
+        assert!(backend_admitted("zhihe-a210"));
+        assert!(backend_admitted("sophgo-sg2044"));
+        assert!(backend_admitted("spacemit-k5"));
+    }
+
+    #[test]
+    fn empty_backend_and_explicit_rejects_are_denied() {
+        assert!(!backend_admitted(""));
+        // No vendor is blacklisted by code: the default reject table is empty.
+        assert!(REJECTED_BACKENDS.is_empty());
+        // The table is still honoured when an operator fills it.
+        assert!(!backend_admitted_with("k3", &["k3"]));
+        assert!(backend_admitted_with("zhihe-a210", &["k3"]));
+    }
 }

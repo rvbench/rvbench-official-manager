@@ -112,6 +112,36 @@ async fn tools_list_covers_all_nine() {
 }
 
 #[tokio::test]
+async fn tool_schemas_keep_backend_open() {
+    // PLAN §9.1 方案 B / §14: the MCP surface must not close the backend to the
+    // two historical values — pattern + examples instead of enum.
+    let (_t, m) = manager().await;
+    let (_, body) = rpc(
+        &m,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let tools = body["result"]["tools"].as_array().unwrap();
+    for name in ["capabilities", "preflight", "results"] {
+        let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+        let backend = &tool["inputSchema"]["properties"]["backend"];
+        assert_eq!(
+            backend["pattern"], "^[a-z0-9][a-z0-9-]*$",
+            "{name} backend schema: {backend}"
+        );
+        assert!(
+            backend.get("enum").is_none(),
+            "{name} must not close the backend set: {backend}"
+        );
+        assert_eq!(
+            backend["examples"],
+            json!(["k1", "k3"]),
+            "{name} keeps the historical values as examples"
+        );
+    }
+}
+
+#[tokio::test]
 async fn notification_gets_202_without_body() {
     let (_t, m) = manager().await;
     let resp = mcp::handle(
