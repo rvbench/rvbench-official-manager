@@ -13,7 +13,7 @@ RISC-V 算子评测的控制面服务。统一接收 `JobRequest`，维护队列
 | 做 | 不做 |
 |---|---|
 | 接收、校验、持久化作业请求 | 编译候选、执行算子、计时 |
-| 按 backend / implementation / kind / op / dtype / readiness 准入 | 产生数值结论或性能样本 |
+| 按 backend / runtime / kind / op / dtype / readiness 准入 | 产生数值结论或性能样本 |
 | Push / Pull / Hybrid 三通道统一授予与 lease | 认证与节点名单（v1 无认证） |
 | 结果账本、事件去重、观测汇总 | 修改 worker 侧证据 |
 

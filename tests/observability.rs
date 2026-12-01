@@ -18,7 +18,10 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = tokio::spawn(axum::serve(listener, rvbench_manager::router(m.clone())).into_future());
     let c = reqwest::Client::new();
-    let request: JobRequest = serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+    let mut request: JobRequest = serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+    // Explicit runtime id: the fallback for a runtime-less request is a protocol
+    // constant (old id while pinned, llvm/triton after the W71 rev bump).
+    request.runtime = Some("triton".into());
     let j = m.submit(request, None).await.unwrap();
     let response = c
         .get(format!("{base}/observability/summary"))
@@ -76,7 +79,7 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
         .unwrap();
     // `runtime` is part of the contract now, so the row validates as returned.
     validate("ResultsPage", &rows).unwrap();
-    assert_eq!(rows["items"][0]["runtime"]["id"], "spacemit-triton");
+    assert_eq!(rows["items"][0]["runtime"]["id"], "triton");
     assert!(rows["items"][0]["runtime"]["version"].is_null());
     assert_eq!(rows["total"], 1);
     assert_eq!(rows["items"][0]["job_id"], j.job_id);

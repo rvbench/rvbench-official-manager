@@ -65,14 +65,14 @@ async fn directory_merges_declarations_and_never_invents_legacy_rows() {
         "rvbench-worker-k3-1",
         Some(json!([
             runtime(
-                "spacemit-triton",
+                "triton",
                 "0.3.1",
                 json!(["python", "triton"]),
                 json!(["add"]),
                 json!(["float32", "float16"]),
             ),
             runtime(
-                "spacemit-ep",
+                "llvm",
                 "1.0.0",
                 json!(["c"]),
                 json!(["add"]),
@@ -80,21 +80,21 @@ async fn directory_merges_declarations_and_never_invents_legacy_rows() {
             ),
         ])),
         Some(json!([
-            {"context": "x100", "runtime": "spacemit-triton", "capacity": 2},
-            {"context": "x100", "runtime": "spacemit-ep", "capacity": 1},
+            {"context": "x100", "runtime": "triton", "capacity": 2},
+            {"context": "x100", "runtime": "llvm", "capacity": 1},
         ])),
     );
     let second = worker(
         "rvbench-worker-k3-2",
         Some(json!([runtime(
-            "spacemit-triton",
+            "triton",
             "0.3.1",
             json!(["python"]),
             json!(["abs"]),
             json!(["float16"]),
         )])),
         Some(json!([
-            {"context": "a100", "runtime": "spacemit-triton", "capacity": 1},
+            {"context": "a100", "runtime": "triton", "capacity": 1},
         ])),
     );
     let legacy = worker("rvbench-worker-k3-legacy", None, None);
@@ -120,7 +120,7 @@ async fn directory_merges_declarations_and_never_invents_legacy_rows() {
     println!("{}", serde_json::to_string_pretty(&page).unwrap());
     let items = page["items"].as_array().unwrap();
     assert_eq!(items.len(), 2, "legacy workers do not appear");
-    let triton = items.iter().find(|i| i["id"] == "spacemit-triton").unwrap();
+    let triton = items.iter().find(|i| i["id"] == "triton").unwrap();
     assert_eq!(triton["versions"], json!(["0.3.1"]));
     assert_eq!(triton["ops"], json!(["abs", "add"]));
     assert_eq!(triton["dtypes"], json!(["float16", "float32"]));
@@ -132,18 +132,18 @@ async fn directory_merges_declarations_and_never_invents_legacy_rows() {
         triton["workers"],
         json!(["rvbench-worker-k3-1", "rvbench-worker-k3-2"])
     );
-    let ep = items.iter().find(|i| i["id"] == "spacemit-ep").unwrap();
-    assert_eq!(ep["slots"], 1);
-    assert_eq!(ep["workers"], json!(["rvbench-worker-k3-1"]));
+    let llvm = items.iter().find(|i| i["id"] == "llvm").unwrap();
+    assert_eq!(llvm["slots"], 1);
+    assert_eq!(llvm["workers"], json!(["rvbench-worker-k3-1"]));
     let one: Value = c
-        .get(format!("{base}/runtimes/spacemit-triton"))
+        .get(format!("{base}/runtimes/triton"))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(one["id"], "spacemit-triton");
+    assert_eq!(one["id"], "triton");
     assert_eq!(one["slots"], 3);
     let missing = c
         .get(format!("{base}/runtimes/ruyiai-sdk"))
@@ -156,8 +156,11 @@ async fn directory_merges_declarations_and_never_invents_legacy_rows() {
 async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
     let (_temp, base, m) = start().await;
     let c = reqwest::Client::new();
-    let request: rvbench_protocol::JobRequest =
+    let mut request: rvbench_protocol::JobRequest =
         serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+    // Explicit runtime id keeps the expectation independent of the protocol
+    // rev's default-runtime constant (old id while pinned, triton after W71).
+    request.runtime = Some("triton".into());
     let job = m.submit(request, None).await.unwrap();
     let page: Value = c
         .get(format!("{base}/results"))
@@ -173,7 +176,7 @@ async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
         .iter()
         .find(|i| i["job_id"] == job.job_id)
         .unwrap();
-    assert_eq!(item["runtime"]["id"], "spacemit-triton");
+    assert_eq!(item["runtime"]["id"], "triton");
     assert!(
         item["runtime"]["version"].is_null(),
         "a derived ref never claims an observed version"

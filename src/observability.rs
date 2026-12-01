@@ -32,8 +32,10 @@ pub async fn results(
         page.items.iter().map(|item| item.job_id.clone()).collect(),
     )
     .await?;
-    // The protocol's ResultEntry has no runtime yet; the manager adds the stamp
-    // as an additive field and leaves every existing field untouched.
+    // The projection may carry a runtime stamp already (target wire) or omit it
+    // (pinned projection); the manager recomputes the authoritative stamp from
+    // the durable record and writes it as an additive field, leaving every
+    // existing field untouched.
     let mut page = serde_json::to_value(&page).map_err(ApiError::bad)?;
     for item in page["items"].as_array_mut().into_iter().flatten() {
         let stamp = item["job_id"].as_str().and_then(|id| stamps.get(id));
@@ -197,7 +199,7 @@ fn metric_board(
         "generated_at": page.generated_at,
         "excluded": excluded,
         "policy": format!(
-            "same-board-and-environment; verified-in-run; latest-per-implementation; {}-{}; unstable-and-unmeasured-excluded",
+            "same-board-and-environment; verified-in-run; latest-per-runtime; {}-{}; unstable-and-unmeasured-excluded",
             metric.as_str(),
             if descending { "descending" } else { "ascending" }
         ),
@@ -352,7 +354,7 @@ fn runtime_board(
         "generated_at": page.generated_at,
         "excluded": page.excluded,
         "group_by": "runtime",
-        "policy": "same-workload; same-runtime; verified-in-run; latest-per-implementation; median-ascending",
+        "policy": "same-workload; same-runtime; verified-in-run; latest-per-runtime; median-ascending",
         "groups": groups,
     }))
 }
@@ -1018,7 +1020,7 @@ mod tests {
         }))
         .unwrap();
         let stamp = |version: Option<&str>| runtimes::Stamp {
-            id: "spacemit-triton".into(),
+            id: "triton".into(),
             version: version.map(str::to_string),
         };
         let mut stamps = BTreeMap::new();
@@ -1028,7 +1030,7 @@ mod tests {
         assert_eq!(board["group_by"], "runtime");
         let groups = board["groups"].as_array().unwrap();
         assert_eq!(groups.len(), 2, "different workloads never merge");
-        assert_eq!(groups[0]["group_id"], "w1|spacemit-triton|0.3");
+        assert_eq!(groups[0]["group_id"], "w1|triton|0.3");
         assert_eq!(groups[0]["runtime"]["version"], "0.3.1");
         assert_eq!(groups[0]["op"], "add");
         assert_eq!(groups[0]["shape"], json!([64, 64]));
@@ -1037,7 +1039,7 @@ mod tests {
         assert_eq!(entries[0]["job"]["job_id"], "a");
         assert_eq!(entries[0]["rank"], 1);
         assert_eq!(entries[1]["rank"], 2);
-        assert_eq!(entries[0]["job"]["runtime"]["id"], "spacemit-triton");
+        assert_eq!(entries[0]["job"]["runtime"]["id"], "triton");
         assert_eq!(groups[1]["group_id"], "w2|unattributed|*");
         assert!(groups[1]["runtime"]["version"].is_null());
         assert_eq!(groups[1]["entries"][0]["job"]["job_id"], "d");

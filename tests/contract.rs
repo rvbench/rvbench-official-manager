@@ -7,8 +7,19 @@ fn request() -> JobRequest {
 fn registration() -> WorkerRegistration {
     serde_json::from_value(json!({"worker_id":"test","board_id":"board","instance_id":id(),"backend":"k3","kinds":["func","correctness"],"delivery":"pull","url":"http://127.0.0.1:18801","capacity":1,"direct_active":0,"ready":true,"environment":{"ops":["add","abs"],"dtypes":["float32"]},"protocol_version":"1.0.0"})).unwrap()
 }
+/// One runtime declaration on the target runtime-id axis (PLAN §9.2 C4).
+fn runtime(id: &str, ready: bool, dtypes: &[&str], source_kinds: &[&str]) -> Value {
+    json!({
+        "id": id, "version": "0.3.0",
+        "source_kinds": source_kinds,
+        "entry": {"symbol": "candidate", "abi": "triton"},
+        "ops": ["add"],
+        "dtypes": dtypes,
+        "ready": ready,
+    })
+}
 #[tokio::test]
-async fn claims_match_implementation_capabilities_on_either_hardware() {
+async fn claims_match_runtime_capabilities_on_either_hardware() {
     // Data-driven backend values (PLAN §9.1 方案 B): deserialize from the wire
     // string instead of naming enum variants, so this test still compiles when
     // `BackendId` becomes a string newtype.
@@ -24,28 +35,46 @@ async fn claims_match_implementation_capabilities_on_either_hardware() {
         })
         .await
         .unwrap();
+        // The runtime-id axis is the only declaration source (C4): the legacy
+        // environment.implementations map is gone and must not be used.
         let mut c = registration();
         c.backend = backend.clone();
-        c.environment = serde_json::from_value(json!({"implementations":{
-            "native-c":{"ready":true,"ops":["add"],"dtypes":["float32"]},
-            "triton":{"ready":false,"ops":["add"],"dtypes":["float32","float16"]}
-        }}))
-        .unwrap();
+        c.runtimes = Some(
+            serde_json::from_value(json!([
+                runtime("llvm", true, &["float32"], &["c"]),
+                runtime(
+                    "triton",
+                    false,
+                    &["float32", "float16"],
+                    &["python", "triton"]
+                ),
+            ]))
+            .unwrap(),
+        );
         m.register(c.clone()).await.unwrap();
         let mut t = c.clone();
         t.worker_id = "triton-worker".into();
         t.instance_id = id();
-        t.environment = serde_json::from_value(json!({"implementations":{
-            "triton":{"ready":true,"ops":["add"],"dtypes":["float32","float16"]}
-        }}))
-        .unwrap();
+        t.runtimes = Some(
+            serde_json::from_value(json!([runtime(
+                "triton",
+                true,
+                &["float32", "float16"],
+                &["python", "triton"]
+            )]))
+            .unwrap(),
+        );
         m.register(t.clone()).await.unwrap();
         let mut r = request();
         r.backend = backend;
-        r.implementation = Some(KernelImplementation::Triton);
+        // Name the runtime id explicitly: the pinned protocol still derives the
+        // pre-C1 default for a runtime-less request, while the target wire
+        // derives llvm/triton. The claim assertion is about declared
+        // capabilities, so it must not depend on that protocol constant.
+        r.runtime = Some("triton".into());
         r.dtype = JobRequestDtype::Float16;
         let triton_job = m.submit(r.clone(), None).await.unwrap();
-        r.implementation = Some(KernelImplementation::NativeC);
+        r.runtime = Some("llvm".into());
         let unsupported_dtype = m.submit(r.clone(), None).await.unwrap();
         r.dtype = JobRequestDtype::Float32;
         let c_job = m.submit(r, None).await.unwrap();

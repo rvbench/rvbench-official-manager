@@ -3,7 +3,7 @@
   "info": {
     "title": "rvbench-manager",
     "version": "1.6.0",
-    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md."
+    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md. v1.7 (identity v2, W70+W71) opens backend identity (k1/k3 stay historical, new chips use <vendor>-<chip>) and moves the display axis to wire runtime ids (llvm / triton): /console/capabilities columns are the llvm/triton display seed plus every runtime id a worker declared in runtimes[] (or its environment.runtimes mirror), unknown ids keep the verbatim value and carry known/label markers; /console/facilities rows carry known/label; /results rows carry the additive runtime stamp ({id, version}, unattributed when unresolvable) and /console/bootstrap recent rows show the runtime id (an em dash when the stored data predates runtime attribution); the deprecated implementation axis is deleted with no aliases and no dual read."
   },
   "security": [],
   "tags": [
@@ -248,7 +248,7 @@
       "get": {
         "operationId": "listRuntimes",
         "summary": "Runtime 目录：聚合所有已注册 worker 的 runtimes[]",
-        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。没有 runtimes[] 的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
+        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。声明来源是 wire runtimes[]，或其 environment.runtimes 镜像（worker engine 为旧 manager 双写的那份）；两者都没有的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
         "security": [],
         "responses": {
           "200": {
@@ -2712,7 +2712,7 @@
       "get": {
         "operationId": "consoleFacilities",
         "summary": "按 backend 聚合的设施卡数据",
-        "description": "数据源 = /cluster/workers 运行时行 + worker 注册表，按 backend 聚合为单行。backend 目前仅 k3/k1（BackendId 枚举）；XiangShan/Ruyi/XuanTie 未接入，不出现在本响应，由前端以「未接入」灰卡占位并说明原因。\n",
+        "description": "数据源 = /cluster/workers 运行时行 + worker 注册表，按 backend 聚合为单行。backend 身份开放（v1.7）：k1/k3 是历史值，其余注册值（如 zhihe-a210）原样成行并带 known=false 与 label「未知芯片」标记；只有注册过 worker 的 backend 出现，未注册的由前端以「未接入」灰卡占位。\n",
         "tags": [
           "console"
         ],
@@ -2773,7 +2773,7 @@
       "get": {
         "operationId": "consoleCapabilities",
         "summary": "运行时 × 后端可用性矩阵",
-        "description": "runtime ∈ {native-c, triton, tilelang} × backend ∈ {k3, k1}；从 worker 注册的 kinds + environment 聚合，无在线 worker 声明该 runtime 的格子 available=false 且 reason 非空。worker_auth 告知前端机器注册的认证口径。\n",
+        "description": "矩阵 = runtime id 列 × backend 列（v1.7 / PLAN §9.2 C3+C4）。runtime 列 = 展示 seed {llvm, triton} ∪ 各 worker 在 runtimes[]（或 environment.runtimes 镜像）里声明的 runtime id；backend 列 = 展示 seed {k1, k3} ∪ 注册值。未知 runtime/backend 原样展示并带 known=false 与 label 标记，不 panic、不做别名（旧 spacemit-* 不会点亮 llvm/triton 列）。无在线 worker 声明该 runtime 的格子 available=false 且 reason 非空。能力只从 runtimes[] 声明聚合，已删除的 environment.implementations 轴不再读取。worker_auth 告知前端机器注册的认证口径。\n",
         "tags": [
           "console"
         ],
@@ -3518,6 +3518,7 @@
           "job_id",
           "op",
           "backend",
+          "runtime",
           "state",
           "at"
         ],
@@ -3531,6 +3532,10 @@
           "backend": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
           },
+          "runtime": {
+            "type": "string",
+            "description": "runtime id 展示值（ResultEntry.runtime.id）；无 runtime 归属的历史记录为 em dash（—），不伪造默认值。"
+          },
           "state": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobState"
           },
@@ -3543,9 +3548,11 @@
       "FacilityItem": {
         "type": "object",
         "additionalProperties": false,
-        "description": "单个 backend 的聚合行。backend 目前仅 k3/k1；XiangShan/Ruyi/XuanTie 未接入，不在本列表出现，由前端以「未接入」灰卡占位。",
+        "description": "单个 backend 的聚合行。backend 身份开放（v1.7）：只有注册过 worker 的 backend 出现，未知值原样保留并带 known=false 与「未知芯片」label。",
         "required": [
           "backend",
+          "known",
+          "label",
           "online",
           "ready",
           "capacity",
@@ -3556,6 +3563,14 @@
         "properties": {
           "backend": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+          },
+          "known": {
+            "type": "boolean",
+            "description": "控制台是否有该 backend 的专用展示（k1/k3 为 true）；仅展示用，不代表准入。"
+          },
+          "label": {
+            "type": "string",
+            "description": "展示名：known=true 为 wire 值原样，否则「<值>（未知芯片）」。"
           },
           "online": {
             "type": "integer",
@@ -3619,7 +3634,11 @@
         "additionalProperties": false,
         "required": [
           "runtime",
+          "runtime_known",
+          "runtime_label",
           "backend",
+          "known",
+          "label",
           "available",
           "reason",
           "dtypes",
@@ -3628,14 +3647,27 @@
         "properties": {
           "runtime": {
             "type": "string",
-            "enum": [
-              "native-c",
-              "triton",
-              "tilelang"
-            ]
+            "pattern": "^[a-z][a-z0-9-]{0,31}$",
+            "description": "wire runtime id（原样展示；未知 id 不折叠到 llvm/triton）。"
+          },
+          "runtime_known": {
+            "type": "boolean",
+            "description": "控制台是否有该 runtime 的专用展示（llvm/triton 为 true）；仅展示用。"
+          },
+          "runtime_label": {
+            "type": "string",
+            "description": "runtime 展示名：known=true 为原值，否则「<值>（未知运行时）」。"
           },
           "backend": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+          },
+          "known": {
+            "type": "boolean",
+            "description": "控制台是否有该 backend 的专用展示（k1/k3 为 true）；仅展示用。"
+          },
+          "label": {
+            "type": "string",
+            "description": "backend 展示名：known=true 为 wire 值原样，否则「<值>（未知芯片）」。"
           },
           "available": {
             "type": "boolean",

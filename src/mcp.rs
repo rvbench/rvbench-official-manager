@@ -100,6 +100,18 @@ fn backend_schema() -> Value {
     })
 }
 
+/// Runtime identity is an open id with an optional `@major.minor[.patch]` pin
+/// (PLAN §9.2 C4: the `KernelImplementation` enum is deleted, runtime ids are
+/// the only axis). `llvm`/`triton` are examples, not a closed set — a vendor
+/// runtime id such as `ruyiai-sdk` is expressible without a schema change.
+fn runtime_schema() -> Value {
+    json!({
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9-]{0,31}(@[0-9]+\\.[0-9]+(\\.[0-9]+)?)?$",
+        "examples": ["llvm", "triton"]
+    })
+}
+
 fn tool_defs() -> Vec<Value> {
     vec![
         json!({
@@ -132,8 +144,7 @@ fn tool_defs() -> Vec<Value> {
                     "op": {"type": "string"},
                     "shape": {"type": "array", "items": {"type": "integer"}},
                     "dtype": {"type": "string", "enum": ["float32", "float16"]},
-                    "implementation": {"type": "string", "enum": ["triton", "native-c"]},
-                    "runtime": {"type": "string"},
+                    "runtime": runtime_schema(),
                     "source_kind": {"type": "string", "enum": ["c", "python", "triton", "mlir"]}
                 },
                 "required": ["backend", "op"]
@@ -372,7 +383,10 @@ async fn list_workers(m: &Arc<Manager>, headers: &HeaderMap) -> ToolResult {
                     let env = &info["environment"];
                     let mut ops: Vec<String> = Vec::new();
                     let mut dtypes: Vec<String> = Vec::new();
-                    // 新协议在 runtimes[] 里声明能力，legacy 在 environment.implementations。
+                    // Runtime declarations live in runtimes[]; the worker engine
+                    // mirrors the same declarations into environment.runtimes for
+                    // managers that only read the environment blob. The deleted
+                    // environment.implementations axis is never consulted (C4).
                     let mut collect = |decl: &Value| {
                         for key in ["ops", "dtypes"] {
                             let Some(list) = decl.get(key).and_then(Value::as_array) else {
@@ -392,9 +406,9 @@ async fn list_workers(m: &Arc<Manager>, headers: &HeaderMap) -> ToolResult {
                         .filter(|a| !a.is_empty())
                         .cloned()
                         .unwrap_or_else(|| {
-                            env.get("implementations")
-                                .and_then(Value::as_object)
-                                .map(|m| m.values().cloned().collect())
+                            env.get("runtimes")
+                                .and_then(Value::as_array)
+                                .cloned()
                                 .unwrap_or_default()
                         });
                     for decl in declared
@@ -405,6 +419,15 @@ async fn list_workers(m: &Arc<Manager>, headers: &HeaderMap) -> ToolResult {
                     }
                     ops.sort();
                     dtypes.sort();
+                    // The runtime ids this worker declares (ready or not), so a
+                    // client can tell which stack a worker advertises (C3).
+                    let mut runtimes: Vec<String> = declared
+                        .iter()
+                        .filter_map(|d| d.get("id").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect();
+                    runtimes.sort();
+                    runtimes.dedup();
                     let busy = row["assignments"].as_array().map(Vec::len).unwrap_or(0);
                     let last_seen = row["last_seen"].as_f64().unwrap_or(0.0);
                     json!({
@@ -423,6 +446,7 @@ async fn list_workers(m: &Arc<Manager>, headers: &HeaderMap) -> ToolResult {
                             .map(|s| s.lines().next().unwrap_or(s).to_string()),
                         "ops": ops,
                         "dtypes": dtypes,
+                        "runtimes": runtimes,
                     })
                 })
                 .collect()
@@ -608,7 +632,7 @@ fn build_request(args: &Value) -> Result<JobRequest, (i64, String)> {
         "repetitions": 1,
         "timeout_secs": 60,
     });
-    for key in ["runtime", "implementation", "source_kind", "entry"] {
+    for key in ["runtime", "source_kind", "entry"] {
         if let Some(v) = args.get(key) {
             value[key] = v.clone();
         }
@@ -728,7 +752,7 @@ fn explain(args: &Value) -> ToolResult {
         ),
         "SOURCE_KIND_UNSUPPORTED" => (
             "源码方言与该 runtime 接受的不符",
-            "triton 源码投 triton runtime；C 源码投 native-c",
+            "triton 源码投 triton runtime；C 源码投 llvm runtime",
             false,
         ),
         "OP_UNSUPPORTED" => (

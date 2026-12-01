@@ -13,7 +13,7 @@ fn registration() -> WorkerRegistration {
         "capacity": 1, "direct_active": 0, "ready": true,
         "environment": {"ops": ["add", "abs"], "dtypes": ["float32"]},
         "runtimes": [{
-            "id": "spacemit-triton", "version": "0.3.0",
+            "id": "triton", "version": "0.3.0",
             "source_kinds": ["triton"], "entry": {"symbol": "candidate", "abi": "triton"},
             "ops": ["add", "softmax"], "dtypes": ["float32", "float16"],
             "limits": {"max_source_bytes": 1048576}, "ready": true
@@ -112,6 +112,38 @@ async fn tools_list_covers_all_nine() {
 }
 
 #[tokio::test]
+async fn tool_schemas_keep_runtime_open() {
+    // PLAN §9.2 C4: the implementation enum is gone; runtime is an open runtime
+    // id (with an optional version pin), llvm/triton only as examples.
+    let (_t, m) = manager().await;
+    let (_, body) = rpc(
+        &m,
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+    )
+    .await;
+    let tools = body["result"]["tools"].as_array().unwrap();
+    let tool = tools.iter().find(|t| t["name"] == "preflight").unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    assert!(
+        props.get("implementation").is_none(),
+        "the KernelImplementation parameter must be gone: {props}"
+    );
+    let runtime = &props["runtime"];
+    assert!(
+        runtime["pattern"]
+            .as_str()
+            .unwrap()
+            .starts_with("^[a-z][a-z0-9-]"),
+        "runtime schema must declare the wire pattern: {runtime}"
+    );
+    assert_eq!(
+        runtime["examples"],
+        json!(["llvm", "triton"]),
+        "llvm/triton stay as examples, not a closed enum: {runtime}"
+    );
+}
+
+#[tokio::test]
 async fn tool_schemas_keep_backend_open() {
     // PLAN §9.1 方案 B / §14: the MCP surface must not close the backend to the
     // two historical values — pattern + examples instead of enum.
@@ -206,7 +238,7 @@ async fn capabilities_indexes_ops_after_worker_registration() {
     assert!(ops.contains_key("add"), "op 索引应含 add");
     assert!(ops.contains_key("softmax"), "op 索引应含 softmax");
     let add = ops["add"].as_array().unwrap();
-    assert_eq!(add[0]["runtime"], "spacemit-triton");
+    assert_eq!(add[0]["runtime"], "triton");
     assert_eq!(add[0]["backends"], json!(["k3"]));
 }
 
@@ -232,6 +264,7 @@ async fn workers_are_trimmed_and_flatten_ops() {
     // 只有 ready 的 runtime 贡献能力。
     assert_eq!(row["ops"], json!(["add", "softmax"]));
     assert_eq!(row["dtypes"], json!(["float16", "float32"]));
+    assert_eq!(row["runtimes"], json!(["triton"]));
     // UI 用的字段不再出现。
     assert!(row.get("assignments").is_none());
     assert!(row.get("environment").is_none());
@@ -242,11 +275,28 @@ async fn preflight_explains_rejection_per_worker() {
     let (_t, m) = manager().await;
     m.register(registration()).await.unwrap();
 
-    let ok = text(&call(&m, "preflight", json!({"backend": "k3", "op": "add"})).await);
+    // The runtime is passed by id: under the pinned protocol rev a runtime-less
+    // k3 request still derives the pre-C1 default, so an explicit id keeps this
+    // assertion about the declared capability, not about protocol constants.
+    let ok = text(
+        &call(
+            &m,
+            "preflight",
+            json!({"backend": "k3", "op": "add", "runtime": "triton"}),
+        )
+        .await,
+    );
     assert_eq!(ok["admissible"], true);
     assert_eq!(ok["candidates"][0]["supports"], true);
 
-    let bad = text(&call(&m, "preflight", json!({"backend": "k3", "op": "conv3d"})).await);
+    let bad = text(
+        &call(
+            &m,
+            "preflight",
+            json!({"backend": "k3", "op": "conv3d", "runtime": "triton"}),
+        )
+        .await,
+    );
     assert_eq!(bad["admissible"], false);
     assert_eq!(bad["candidates"][0]["reason"], "OP_UNSUPPORTED");
 }

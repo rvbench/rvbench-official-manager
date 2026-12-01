@@ -347,8 +347,8 @@ async fn capabilities_reflect_worker_registration() {
         );
     }
 
-    // Register a k3 worker declaring triton via environment.implementations
-    // (the same wire convention tests/contract.rs uses for scheduling).
+    // Register a k3 worker declaring the `triton` runtime id in runtimes[]
+    // (PLAN §9.2 C3/C4: the runtime-id axis is the only declaration source).
     let r = c
         .post(format!("{base}/workers"))
         .header(reqwest::header::AUTHORIZATION, bearer(&alice))
@@ -360,11 +360,13 @@ async fn capabilities_reflect_worker_registration() {
     let created: Value = r.json().await.unwrap();
     let token = created["token"]["token"].as_str().unwrap().to_string();
     let mut reg = registration("k3-triton", "k3");
-    reg["environment"] = json!({
-        "ops": ["add"],
-        "dtypes": ["float32"],
-        "implementations": {"triton": {"ready": true, "ops": ["add"], "dtypes": ["float32", "float16"]}}
-    });
+    reg["runtimes"] = json!([{
+        "id": "triton", "version": "0.3.0",
+        "source_kinds": ["python", "triton"],
+        "entry": {"symbol": "candidate", "abi": "triton"},
+        "ops": ["add"], "dtypes": ["float32", "float16"],
+        "ready": true
+    }]);
     let r = c
         .post(format!("{base}/cluster/workers/register"))
         .header(reqwest::header::AUTHORIZATION, bearer(&token))
@@ -398,6 +400,75 @@ async fn capabilities_reflect_worker_registration() {
         "a registered declaration must flip the cell: {cell}"
     );
     assert!(cell["reason"].is_null(), "available cells carry no reason");
+}
+
+// ---------------------------------------------------------------------------
+// §6 matrix, case 3b (C4): old runtime ids render verbatim, never aliased.
+// ---------------------------------------------------------------------------
+#[tokio::test]
+async fn capabilities_render_unknown_runtime_ids_without_aliasing() {
+    let (_t, base) = start(AuthMode::Enforce).await;
+    let c = client();
+    let alice = login(&c, &base, "alice").await;
+
+    let r = c
+        .post(format!("{base}/workers"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&alice))
+        .json(&json!({"worker_id": "k3-old"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let created: Value = r.json().await.unwrap();
+    let token = created["token"]["token"].as_str().unwrap().to_string();
+    let mut reg = registration("k3-old", "k3");
+    // A worker binary from the pre-C1 window still reports this id.
+    reg["runtimes"] = json!([{
+        "id": "spacemit-triton", "version": "0.3.0",
+        "source_kinds": ["triton"],
+        "entry": {"symbol": "candidate", "abi": "triton"},
+        "ops": ["add"], "dtypes": ["float32", "float16"],
+        "ready": true
+    }]);
+    let r = c
+        .post(format!("{base}/cluster/workers/register"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&token))
+        .json(&reg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // First read after registration: the global cache is still empty.
+    let caps: Value = c
+        .get(format!("{base}/console/capabilities"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&alice))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cell = |runtime: &str, backend: &str| {
+        caps["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["runtime"] == runtime && i["backend"] == backend)
+            .unwrap_or_else(|| panic!("{runtime} x {backend} cell missing: {caps}"))
+            .clone()
+    };
+    let old = cell("spacemit-triton", "k3");
+    assert_eq!(
+        old["available"], true,
+        "declared old id must render as its own column: {old}"
+    );
+    assert_eq!(old["runtime_known"], false);
+    assert_eq!(old["runtime_label"], "spacemit-triton（未知运行时）");
+    assert_eq!(old["dtypes"], json!(["float16", "float32"]));
+    // No alias: the target `triton` column stays dark for the same worker.
+    assert_eq!(cell("triton", "k3")["available"], false);
+    assert_eq!(cell("llvm", "k3")["available"], false);
 }
 
 // ---------------------------------------------------------------------------

@@ -28,12 +28,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// The runtime-id axis of the capability matrix (PLAN §9.2 C3): rows are wire
-/// runtime ids, not `KernelImplementation` names. `llvm` is the target
-/// spelling of both the old `native-c` implementation and the old
-/// `spacemit-ep` runtime id; `tilelang` was implementation-axis only and is
-/// dropped with C4 (C4 deletes the alias table in `canonical_runtime`, not
-/// this constant).
+/// The runtime-id axis of the display (PLAN §9.2 C3/C4): rows are wire runtime
+/// ids, never `KernelImplementation` names. The two target ids seed the
+/// capability matrix so a fresh manager still renders the familiar grid; every
+/// runtime id registrations actually declare is appended verbatim. Track C has
+/// no alias table (D4): an old worker still reporting `spacemit-*` renders
+/// under its own id, marked unknown, and never lightens an `llvm`/`triton`
+/// cell (one cut, no dual read).
 const RUNTIMES: [&str; 2] = ["llvm", "triton"];
 
 /// Board cards the console has a dedicated presentation for. This is a display
@@ -69,6 +70,38 @@ fn backend_columns<'a>(registered: impl Iterator<Item = &'a str>) -> Vec<String>
     for backend in registered {
         if !columns.iter().any(|column| column == backend) {
             columns.push(backend.to_string());
+        }
+    }
+    columns
+}
+
+/// Whether the console ships a dedicated presentation for this runtime id. Same
+/// display-only policy as [`backend_known`]: it never gates admission.
+fn runtime_known(runtime: &str) -> bool {
+    RUNTIMES.contains(&runtime)
+}
+
+/// Runtime display label: the wire id verbatim, annotated only when the console
+/// has no dedicated presentation for it. Never panics and never maps an old
+/// spelling onto a target id.
+fn runtime_label(runtime: &str) -> String {
+    if runtime_known(runtime) {
+        runtime.to_string()
+    } else {
+        format!("{runtime}（未知运行时）")
+    }
+}
+
+/// Capability-matrix runtime columns: the target display seed plus every runtime
+/// id some registration declared (top-level `runtimes[]` or its
+/// `environment.runtimes` mirror), deduped and otherwise verbatim. A worker
+/// still on the old `spacemit-*` ids therefore adds its own column instead of
+/// being aliased onto `llvm`/`triton` (PLAN §9.2 D4).
+fn runtime_columns(declared: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut columns: Vec<String> = RUNTIMES.iter().map(|runtime| runtime.to_string()).collect();
+    for runtime in declared {
+        if !columns.iter().any(|column| column == &runtime) {
+            columns.push(runtime);
         }
     }
     columns
@@ -229,20 +262,7 @@ async fn recompute_blocks(m: &Manager) -> Result<Value, AuthError> {
         .map(|c| c.count)
         .sum();
     // artifacts = 证据工件数, i.e. the unfiltered /results total.
-    let recent: Vec<Value> = view
-        .results
-        .iter()
-        .take(5)
-        .map(|r| {
-            json!({
-                "job_id": r.job_id,
-                "op": r.op,
-                "backend": r.backend.as_str(),
-                "state": r.state.as_str(),
-                "at": rfc3339_to_unix(&r.submitted_at).map(|t| t as i64).unwrap_or(0),
-            })
-        })
-        .collect();
+    let recent = recent_rows(&view.results);
     Ok(json!({
         "kpi": {
             "queued": queued,
@@ -259,6 +279,37 @@ async fn recompute_blocks(m: &Manager) -> Result<Value, AuthError> {
         ),
         "features": features_rows(),
     }))
+}
+
+/// Display id for the runtime a row is attributed to (PLAN §9.2 C3). The wire
+/// keeps the stamp optional because pre-runtime records have none: those rows
+/// render an em dash rather than an invented id, and an empty id is treated the
+/// same way. Never panics.
+fn runtime_display(runtime: Option<&RuntimeStamp>) -> &str {
+    runtime
+        .map(|stamp| stamp.id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or("—")
+}
+
+/// Recent evidence stream (bootstrap `recent`, at most 5 rows). `backend` and
+/// `runtime` are the two display axes; both are wire values verbatim, and a
+/// record that predates runtime attribution renders "—" instead of failing.
+fn recent_rows(results: &[ResultEntry]) -> Vec<Value> {
+    results
+        .iter()
+        .take(5)
+        .map(|r| {
+            json!({
+                "job_id": r.job_id,
+                "op": r.op,
+                "backend": r.backend.as_str(),
+                "runtime": runtime_display(r.runtime.as_ref()),
+                "state": r.state.as_str(),
+                "at": rfc3339_to_unix(&r.submitted_at).map(|t| t as i64).unwrap_or(0),
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +434,16 @@ fn capabilities_view(
     // false + reason), and every registered backend is appended as-is. Unknown
     // chips are labelled, never rejected or expanded by a match on the wire enum.
     let backends = backend_columns(workers.iter().map(|w| w.worker.backend.as_str()));
+    // Runtime rows are the target display seed plus every declared runtime id
+    // (PLAN §9.2 C3): a vendor that ships a new runtime appears without a code
+    // change, and an old `spacemit-*` declaration keeps its own column instead
+    // of being folded onto a target id (D4 has no aliases).
+    let runtimes = runtime_columns(
+        workers
+            .iter()
+            .flat_map(|w| crate::runtimes::declarations(&w.worker))
+            .map(|decl| decl.id),
+    );
     let mut items = Vec::new();
     for backend in backends {
         let backend = backend.as_str();
@@ -394,7 +455,8 @@ fn capabilities_view(
                     && !revoked.contains(&w.worker.worker_id)
             })
             .collect();
-        for runtime in RUNTIMES {
+        for runtime in &runtimes {
+            let runtime = runtime.as_str();
             let mut dtypes = BTreeSet::new();
             let mut kinds = BTreeSet::new();
             let mut available = false;
@@ -414,6 +476,10 @@ fn capabilities_view(
             };
             items.push(json!({
                 "runtime": runtime,
+                // Display markers for the runtime axis: unknown ids keep the
+                // verbatim wire value and never panic (PLAN §9.2 D4 window).
+                "runtime_known": runtime_known(runtime),
+                "runtime_label": runtime_label(runtime),
                 "backend": backend,
                 "known": backend_known(backend),
                 "label": backend_label(backend),
@@ -431,96 +497,22 @@ fn capabilities_view(
     })
 }
 
-/// Runtime declaration mapping, kept in lockstep with worker_supports_request.
-/// The runtime-id axis is authoritative (PLAN §9.2 C3/C4): an explicit
-/// `runtimes[]` declaration matches by runtime id; a legacy
-/// `environment.implementations[name].ready == true` still declares a runtime
-/// under its implementation name until C4 deletes that axis; a registration
-/// with neither only serves its backend's implicit runtime (`llvm` on k1,
-/// `triton` on k3 — unknown backends get none). Everything here compares
-/// strings, never matches `BackendId`/`KernelImplementation`, so the module
-/// keeps compiling when Track B lands.
+/// Runtime capability mapping for the matrix, on the runtime-id axis only
+/// (PLAN §9.2 C3/C4). A runtime is declared by the wire `runtimes[]` or by the
+/// `environment.runtimes` mirror the worker engine writes for old managers; a
+/// registration with neither declares nothing and is rendered as unknown
+/// instead of guessing from the backend or from the deleted
+/// `environment.implementations` map. Matching is exact — `triton` and
+/// `spacemit-triton` are different ids — so Track C needs no alias table.
 fn runtime_dtypes(w: &ObservedWorker, runtime: &str) -> Option<Vec<String>> {
-    let env = &w.worker.environment.additional_properties;
-    if let Some(declared) = w
-        .worker
-        .runtimes
-        .as_ref()
-        .filter(|runtimes| !runtimes.is_empty())
-    {
-        // New-style declaration: compare canonical runtime ids, so a worker
-        // still reporting the pre-C1 `spacemit-triton` lands on the `triton` row.
-        let decl = declared
+    let declared = crate::runtimes::declarations(&w.worker);
+    let decl = declared.iter().find(|decl| decl.id == runtime)?;
+    decl.ready.then(|| {
+        decl.dtypes
             .iter()
-            .find(|decl| canonical_runtime(decl.id.as_str()) == runtime)?;
-        if !decl.ready {
-            return None;
-        }
-        return Some(
-            decl.dtypes
-                .iter()
-                .map(|dtype| dtype.as_str().to_string())
-                .collect(),
-        );
-    }
-    if let Some(modes) = env.get("implementations").and_then(Value::as_object) {
-        // Legacy implementation axis (C4 removes it): accept the runtime id as
-        // the key, or its historical implementation name.
-        let capability = modes.get(runtime).or_else(|| {
-            modes
-                .iter()
-                .find(|(key, _)| canonical_runtime(key.as_str()) == runtime)
-                .map(|(_, capability)| capability)
-        })?;
-        if capability.get("ready") != Some(&json!(true)) {
-            return None;
-        }
-        return Some(
-            capability
-                .get("dtypes")
-                .map(string_values)
-                .unwrap_or_default(),
-        );
-    }
-    // Oldest registrations: exactly one implicit runtime, derived from the
-    // backend string. `None` for an unknown backend means "serves nothing
-    // implicitly" — an explicit failure, never a silent fallback to k3.
-    if implicit_runtime_of_backend(w.worker.backend.as_str()) != Some(runtime) {
-        return None;
-    }
-    Some(env.get("dtypes").map(string_values).unwrap_or_default())
-}
-
-/// One-way mapping from legacy implementation/runtime spellings onto the
-/// runtime-id axis (PLAN §9.2 C1). Delete together with C4: the target state has
-/// no aliases.
-fn canonical_runtime(id: &str) -> &str {
-    match id {
-        "native-c" | "spacemit-ep" => "llvm",
-        "spacemit-triton" => "triton",
-        other => other,
-    }
-}
-
-/// The implicit runtime a legacy registration serves, on the runtime-id axis
-/// (C1 renames `spacemit-ep` to `llvm`). Unknown backends declare nothing and
-/// get no implicit runtime: no fallback, no panic (PLAN §9.1 方案 B).
-fn implicit_runtime_of_backend(backend: &str) -> Option<&'static str> {
-    match backend {
-        "k1" => Some("llvm"),
-        "k3" => Some("triton"),
-        _ => None,
-    }
-}
-
-fn string_values(v: &Value) -> Vec<String> {
-    v.as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+            .map(|dtype| dtype.as_str().to_string())
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +559,7 @@ const FEATURES: &[FeatureRow] = &[
         name: "排行榜",
         area: "工作台",
         status: "ga",
-        note: "同板同环境分组，按实现取最新有效测量",
+        note: "同板同环境分组，按 runtime 取最新有效测量",
         doc: "/docs/features/leaderboard.md",
     },
     FeatureRow {
@@ -623,7 +615,7 @@ const FEATURES: &[FeatureRow] = &[
         name: "运行时矩阵",
         area: "设施",
         status: "beta",
-        note: "native-c/triton 实时可用性聚合，tilelang 待 worker 接入",
+        note: "llvm/triton 实时可用性聚合；未知 runtime id 原样展示并标记",
         doc: "/docs/features/runtime-matrix.md",
     },
     FeatureRow {
@@ -871,6 +863,24 @@ mod tests {
         }
     }
 
+    /// One `runtimes[]` declaration on the target runtime-id axis.
+    fn runtime_decl(id: &str, ready: bool, dtypes: &[&str]) -> Value {
+        json!({
+            "id": id,
+            "version": "0.3.0",
+            "source_kinds": ["python", "triton"],
+            "entry": {"symbol": "candidate", "abi": "triton"},
+            "ops": ["add"],
+            "dtypes": dtypes,
+            "ready": ready,
+        })
+    }
+
+    fn with_runtimes(mut w: ObservedWorker, declarations: Value) -> ObservedWorker {
+        w.worker.runtimes = Some(serde_json::from_value(declarations).unwrap());
+        w
+    }
+
     #[test]
     fn facilities_counts_by_backend_and_excludes_drained_and_revoked() {
         let now = 1_000_000.;
@@ -903,7 +913,7 @@ mod tests {
             true,
             false,
             true,
-            json!({"implementations":{"native-c":{"ready":true,"ops":["add"],"dtypes":["float32"]}}}),
+            json!({"ops":["add"],"dtypes":["float32"]}),
         );
         let d = worker(
             "w-d",
@@ -959,29 +969,43 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_reflect_runtime_declarations() {
-        let legacy_k3 = worker(
-            "w-k3",
-            "k3",
+    fn capabilities_reflect_declared_runtime_ids() {
+        let k3 = with_runtimes(
+            worker(
+                "w-k3",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("triton", true, &["float32"])]),
+        );
+        let k1 = with_runtimes(
+            worker(
+                "w-k1",
+                "k1",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("llvm", true, &["float32", "float16"])]),
+        );
+        // Pre-runtime data declares nothing: C4 removed the implementation map
+        // and the console no longer guesses a runtime from the backend string.
+        let legacy = worker(
+            "w-legacy",
+            "k1",
             1,
             true,
             false,
             true,
             json!({"ops":["add"],"dtypes":["float32"]}),
         );
-        let k1 = worker(
-            "w-k1",
-            "k1",
-            1,
-            true,
-            false,
-            true,
-            json!({"implementations":{
-                "native-c": {"ready": true, "dtypes": ["float32", "float16"]},
-                "triton": {"ready": false}
-            }}),
-        );
-        let view = capabilities_view(&[legacy_k3, k1], &BTreeSet::new(), true);
+        let view = capabilities_view(&[k3, k1, legacy], &BTreeSet::new(), true);
         assert_eq!(view["worker_auth"], "token");
         let items = view["items"].as_array().unwrap();
         assert_eq!(items.len(), 4, "2 runtime ids x 2 backends");
@@ -992,26 +1016,72 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        // Legacy k3 registration: implicit runtime is triton, never llvm.
+        // Declared by id: triton only on k3, llvm only on k1.
         let t = find("triton", "k3");
         assert_eq!(t["available"], true);
         assert_eq!(t["dtypes"], json!(["float32"]));
         assert_eq!(t["kinds"], json!(["func", "performance"]));
         assert!(t["reason"].is_null());
         assert_eq!(find("llvm", "k3")["available"], false);
-        // k1: declared native-c (the pre-C4 name of llvm), triton not ready.
         let n = find("llvm", "k1");
         assert_eq!(n["available"], true);
         assert_eq!(n["dtypes"], json!(["float16", "float32"]));
         assert_eq!(find("triton", "k1")["reason"], "无在线 worker 声明该运行时");
-        // Every cell keeps the verbatim backend string plus a display marker.
+        // Every cell keeps the verbatim wire values plus display markers.
         for item in items {
             assert_eq!(item["known"], true);
             assert_eq!(item["label"], item["backend"]);
+            assert_eq!(item["runtime_known"], true);
+            assert_eq!(item["runtime_label"], item["runtime"]);
         }
         assert_eq!(
             capabilities_view(&[], &BTreeSet::new(), false)["worker_auth"],
             "open"
+        );
+    }
+
+    #[test]
+    fn capabilities_append_unknown_runtime_ids_verbatim() {
+        // A pre-C1 worker still reporting `spacemit-triton` must be rendered,
+        // not aliased: its own column appears, the target `triton` column stays
+        // dark, and the display carries an unknown marker without panicking
+        // (PLAN §9.2 D4 / §9.1 方案 B).
+        let old = with_runtimes(
+            worker(
+                "w-old",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("spacemit-triton", true, &["float16"])]),
+        );
+        let view = capabilities_view(&[old], &BTreeSet::new(), false);
+        let items = view["items"].as_array().unwrap();
+        assert_eq!(items.len(), 6, "2 backends x 3 runtime columns");
+        let find = |runtime: &str, backend: &str| {
+            items
+                .iter()
+                .find(|i| i["runtime"] == runtime && i["backend"] == backend)
+                .unwrap()
+                .clone()
+        };
+        let cell = find("spacemit-triton", "k3");
+        assert_eq!(cell["available"], true);
+        assert_eq!(cell["runtime_known"], false);
+        assert_eq!(cell["runtime_label"], "spacemit-triton（未知运行时）");
+        assert_eq!(cell["dtypes"], json!(["float16"]));
+        assert_eq!(
+            find("triton", "k3")["available"],
+            false,
+            "no alias: the old id must not light the target column"
+        );
+        assert_eq!(find("spacemit-triton", "k1")["available"], false);
+        assert_eq!(
+            find("spacemit-triton", "k1")["reason"],
+            "该后端暂无在线 worker"
         );
     }
 
@@ -1029,6 +1099,8 @@ mod tests {
         let view = capabilities_view(&[offline], &BTreeSet::new(), false);
         let item = &view["items"][0];
         assert_eq!(item["runtime"], "llvm");
+        assert_eq!(item["runtime_known"], true);
+        assert_eq!(item["runtime_label"], "llvm");
         assert_eq!(item["backend"], "k1");
         assert_eq!(item["known"], true);
         assert_eq!(item["available"], false);
@@ -1058,52 +1130,84 @@ mod tests {
     }
 
     #[test]
-    fn runtime_axis_never_falls_back_for_an_unknown_backend() {
-        // Old spellings fold onto the runtime-id axis (C1); unknown ids stay
-        // verbatim, so nothing is silently substituted.
-        assert_eq!(canonical_runtime("native-c"), "llvm");
-        assert_eq!(canonical_runtime("spacemit-ep"), "llvm");
-        assert_eq!(canonical_runtime("spacemit-triton"), "triton");
-        assert_eq!(canonical_runtime("triton"), "triton");
-        assert_eq!(canonical_runtime("zhihe-a210"), "zhihe-a210");
-        assert_eq!(implicit_runtime_of_backend("k1"), Some("llvm"));
-        assert_eq!(implicit_runtime_of_backend("k3"), Some("triton"));
-        // No implicit runtime for a chip the console does not know: explicit
-        // absence, never a fallback to k3 (PLAN 红线 6 / §9.1 方案 B).
-        assert_eq!(implicit_runtime_of_backend("zhihe-a210"), None);
+    fn runtime_axis_is_exact_and_seeded_for_display() {
+        // The target ids are known display columns; anything else is unknown
+        // but still rendered verbatim — no alias table, no panic.
+        assert!(runtime_known("llvm") && runtime_known("triton"));
+        assert!(!runtime_known("spacemit-triton"));
+        assert!(!runtime_known("native-c"));
+        assert_eq!(runtime_label("triton"), "triton");
+        assert_eq!(
+            runtime_label("spacemit-triton"),
+            "spacemit-triton（未知运行时）"
+        );
+        assert_eq!(runtime_label(""), "（未知运行时）", "empty ids never panic");
+        // Columns: display seed first, then every declared id, deduped.
+        assert_eq!(
+            runtime_columns(std::iter::empty()),
+            vec!["llvm".to_string(), "triton".to_string()]
+        );
+        assert_eq!(
+            runtime_columns([
+                "llvm".to_string(),
+                "spacemit-triton".to_string(),
+                "triton".to_string(),
+                "spacemit-triton".to_string(),
+            ]),
+            vec![
+                "llvm".to_string(),
+                "triton".to_string(),
+                "spacemit-triton".to_string()
+            ]
+        );
     }
 
     #[test]
-    fn runtime_dtypes_prefer_declared_runtime_ids_then_legacy_axes() {
-        // New-style runtimes[] declaration: matched by runtime id (the old wire
-        // id is canonicalized), and it takes precedence over the legacy map.
-        let mut modern = worker(
-            "w-modern",
-            "k3",
+    fn runtime_dtypes_come_only_from_declared_runtime_ids() {
+        // Wire runtimes[]: matched by exact runtime id, with no canonical alias.
+        let modern = with_runtimes(
+            worker(
+                "w-modern",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("triton", true, &["float16"])]),
+        );
+        assert_eq!(
+            runtime_dtypes(&modern, "triton"),
+            Some(vec!["float16".to_string()])
+        );
+        assert_eq!(runtime_dtypes(&modern, "spacemit-triton"), None);
+        assert_eq!(runtime_dtypes(&modern, "llvm"), None);
+
+        // The environment.runtimes mirror carries the same declarations when the
+        // top-level field is absent (old manager shape the worker engine writes).
+        let mut mirror = worker(
+            "w-mirror",
+            "k1",
             1,
             true,
             false,
             true,
             json!({"ops":["add"],"dtypes":["float32"]}),
         );
-        modern.worker.runtimes = Some(
-            serde_json::from_value(json!([{
-                "id": "spacemit-triton", "version": "0.3.0",
-                "source_kinds": ["triton"],
-                "entry": {"symbol": "candidate", "abi": "triton"},
-                "ops": ["add"], "dtypes": ["float16"],
-                "limits": {"max_source_bytes": 1048576}, "ready": true
-            }]))
-            .unwrap(),
-        );
+        mirror.worker.environment = serde_json::from_value(json!({
+            "runtimes": [runtime_decl("llvm", true, &["float32"])]
+        }))
+        .unwrap();
         assert_eq!(
-            runtime_dtypes(&modern, "triton"),
-            Some(vec!["float16".to_string()])
+            runtime_dtypes(&mirror, "llvm"),
+            Some(vec!["float32".to_string()])
         );
-        assert_eq!(runtime_dtypes(&modern, "llvm"), None);
-        // Legacy environment.implementations keys still match their old names.
-        let legacy = worker(
-            "w-legacy",
+        assert_eq!(runtime_dtypes(&mirror, "triton"), None);
+
+        // The deleted environment.implementations axis is never consulted.
+        let deleted = worker(
+            "w-deleted",
             "k1",
             1,
             true,
@@ -1113,26 +1217,66 @@ mod tests {
                 "native-c": {"ready": true, "dtypes": ["float32"]}
             }}),
         );
+        assert_eq!(runtime_dtypes(&deleted, "llvm"), None);
+        assert_eq!(runtime_dtypes(&deleted, "triton"), None);
+
+        // A declaration that is not ready keeps its catalogue row but never
+        // contributes capabilities.
+        let down = with_runtimes(
+            worker(
+                "w-down",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("triton", false, &["float32"])]),
+        );
+        assert_eq!(runtime_dtypes(&down, "triton"), None);
+    }
+
+    #[test]
+    fn recent_rows_render_the_runtime_id_or_a_dash() {
+        let entry = |id: &str, runtime: Option<RuntimeStamp>| {
+            let mut value = json!({
+                "backend": "k3",
+                "board_id": "board",
+                "compilation_status": "passed",
+                "dtype": "float32",
+                "evaluation_status": "passed",
+                "job_id": id,
+                "kind": "correctness",
+                "op": "add",
+                "shape": [64, 64],
+                "source_sha256": "a".repeat(64),
+                "state": "done",
+                "submitted_at": "2026-01-01T00:00:00Z",
+                "worker_id": "w",
+            });
+            if let Some(runtime) = runtime {
+                value["runtime"] = serde_json::to_value(runtime).unwrap();
+            }
+            serde_json::from_value::<ResultEntry>(value).unwrap()
+        };
+        let stamp = |id: &str| RuntimeStamp {
+            id: id.into(),
+            version: None,
+        };
+        let rows = recent_rows(&[
+            entry("a", Some(stamp("triton"))),
+            entry("b", None),
+            entry("c", Some(stamp("llvm"))),
+        ]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["runtime"], "triton");
         assert_eq!(
-            runtime_dtypes(&legacy, "llvm"),
-            Some(vec!["float32".to_string()])
+            rows[1]["runtime"], "—",
+            "pre-runtime records render an em dash, never panic"
         );
-        assert_eq!(runtime_dtypes(&legacy, "triton"), None);
-        // Oldest registrations: one implicit runtime from the backend string.
-        let implicit = worker(
-            "w-implicit",
-            "k3",
-            1,
-            true,
-            false,
-            true,
-            json!({"ops":["add"],"dtypes":["float32"]}),
-        );
-        assert_eq!(
-            runtime_dtypes(&implicit, "triton"),
-            Some(vec!["float32".to_string()])
-        );
-        assert_eq!(runtime_dtypes(&implicit, "llvm"), None);
+        assert_eq!(rows[2]["runtime"], "llvm");
+        assert_eq!(rows[0]["job_id"], "a");
     }
 
     #[test]

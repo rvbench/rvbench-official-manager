@@ -77,18 +77,37 @@ struct Aggregate {
     slots: i64,
     ready: bool,
 }
+/// Declarations on the runtime-id axis (PLAN §9.2 C3/C4). The authoritative copy
+/// is the wire `runtimes[]`; the worker engine also mirrors the same
+/// declarations into `environment.runtimes` for managers that only read the
+/// environment blob, so that mirror is accepted when the top-level field is
+/// absent. Both are keyed by runtime id; the deleted
+/// `environment.implementations` axis is never consulted.
+pub(crate) fn declarations(worker: &WorkerRegistration) -> Vec<RuntimeDecl> {
+    if let Some(runtimes) = worker.runtimes.as_ref().filter(|r| !r.is_empty()) {
+        return runtimes.clone();
+    }
+    worker
+        .environment
+        .additional_properties
+        .get("runtimes")
+        .and_then(|mirror| serde_json::from_value::<Vec<RuntimeDecl>>(mirror.clone()).ok())
+        .unwrap_or_default()
+}
+
 /// Merge every worker's declarations by runtime id: versions dedupe, capability
 /// sets union, slots add up, `ready` is true when at least one worker says so.
 pub(crate) fn catalog<'a>(workers: impl Iterator<Item = &'a WorkerRegistration>) -> Vec<Value> {
     let mut entries = BTreeMap::<String, Aggregate>::new();
     for worker in workers {
-        let Some(runtimes) = worker.runtimes.as_ref().filter(|r| !r.is_empty()) else {
+        let runtimes = declarations(worker);
+        if runtimes.is_empty() {
             continue;
-        };
+        }
         // `slots` is (worker, context, runtime); one worker lists a runtime at
         // most once here even if it declares several versions of it.
         let mut counted = BTreeSet::new();
-        for decl in runtimes {
+        for decl in &runtimes {
             let entry = entries.entry(decl.id.clone()).or_default();
             entry.versions.insert(decl.version.clone());
             entry.source_kinds.extend(
@@ -231,17 +250,17 @@ mod tests {
     fn catalog_dedupes_and_unions_and_skips_legacy_workers() {
         let a = registration(
             "a",
-            json!([runtime("spacemit-triton", "0.3.1")]),
-            json!([{"context": "a100", "runtime": "spacemit-triton", "capacity": 2}]),
+            json!([runtime("triton", "0.3.1")]),
+            json!([{"context": "a100", "runtime": "triton", "capacity": 2}]),
         );
-        let mut second = runtime("spacemit-triton", "0.3.1");
+        let mut second = runtime("triton", "0.3.1");
         second["ops"] = json!(["abs"]);
         second["dtypes"] = json!(["float16"]);
         second["ready"] = json!(false);
         let b = registration(
             "b",
             json!([second]),
-            json!([{"context": "x100", "runtime": "spacemit-triton", "capacity": 1}]),
+            json!([{"context": "x100", "runtime": "triton", "capacity": 1}]),
         );
         let legacy: WorkerRegistration = serde_json::from_value(json!({
             "worker_id": "legacy",
@@ -261,7 +280,7 @@ mod tests {
         let items = catalog([&a, &b, &legacy].into_iter());
         assert_eq!(items.len(), 1, "legacy workers never invent a catalog row");
         let item = &items[0];
-        assert_eq!(item["id"], "spacemit-triton");
+        assert_eq!(item["id"], "triton");
         assert_eq!(item["versions"], json!(["0.3.1"]));
         assert_eq!(item["ops"], json!(["abs", "add"]));
         assert_eq!(item["dtypes"], json!(["float16", "float32"]));
@@ -272,16 +291,47 @@ mod tests {
         assert_eq!(item["workers"], json!(["a", "b"]));
     }
     #[test]
+    fn catalog_reads_the_environment_runtimes_mirror() {
+        // A registration without the top-level runtimes[] may still carry the
+        // declarations in the environment mirror (the worker engine writes both
+        // for old managers). That is the same runtime-id axis, never the
+        // deleted implementation map.
+        let mirror: WorkerRegistration = serde_json::from_value(json!({
+            "worker_id": "mirror",
+            "board_id": "board",
+            "instance_id": "mirror-instance",
+            "backend": "k1",
+            "kinds": ["correctness"],
+            "delivery": "pull",
+            "url": "http://127.0.0.1:1",
+            "capacity": 1,
+            "direct_active": 0,
+            "ready": true,
+            "environment": {"runtimes": [runtime("llvm", "1.0.0")]},
+            "protocol_version": "1.0.0",
+        }))
+        .unwrap();
+        let items = catalog([&mirror].into_iter());
+        assert_eq!(items.len(), 1, "the environment mirror declares a runtime");
+        assert_eq!(items[0]["id"], "llvm");
+        assert_eq!(items[0]["versions"], json!(["1.0.0"]));
+        assert_eq!(items[0]["workers"], json!(["mirror"]));
+    }
+
+    #[test]
     fn stamp_prefers_the_fingerprint_and_never_invents_a_version() {
         let mut job =
             record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap());
-        job.request.runtime = Some("spacemit-triton@0.2".into());
-        assert_eq!(stamp(&job).id, "spacemit-triton");
+        // An explicit request runtime keeps the expectation portable across
+        // protocol revs: the fallback for a runtime-less request is a protocol
+        // constant (`spacemit-triton` pinned, `triton` after W71 bumps the rev).
+        job.request.runtime = Some("triton@0.2".into());
+        assert_eq!(stamp(&job).id, "triton");
         assert_eq!(stamp(&job).version, None);
         job.evaluation = Some(
             serde_json::from_value(json!({
                 "status": "passed",
-                "details": {"runtime": {"id": "spacemit-triton", "version": "0.3.1"}},
+                "details": {"runtime": {"id": "triton", "version": "0.3.1"}},
                 "artifacts": [],
             }))
             .unwrap(),
