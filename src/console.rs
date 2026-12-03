@@ -467,6 +467,22 @@ fn capabilities_view(
                     kinds.extend(w.worker.kinds.iter().map(|k| k.as_str()));
                 }
             }
+            // `toolchain.status` is display metadata (FINAL §2.4 / INTERFACES §5):
+            // the cell carries the worst declared status of the online workers,
+            // and it never changes admission (the capability sets above do).
+            let declared: BTreeSet<&str> = online
+                .iter()
+                .filter_map(|w| runtime_status(w, runtime))
+                .collect();
+            let status = if declared.contains(crate::runtimes::STATUS_NOT_READY) {
+                Some(crate::runtimes::STATUS_NOT_READY)
+            } else if declared.contains(crate::runtimes::STATUS_DEV) {
+                Some(crate::runtimes::STATUS_DEV)
+            } else if declared.contains(crate::runtimes::STATUS_STABLE) {
+                Some(crate::runtimes::STATUS_STABLE)
+            } else {
+                None
+            };
             let reason = if available {
                 None
             } else if online.is_empty() {
@@ -487,6 +503,7 @@ fn capabilities_view(
                 "reason": reason,
                 "dtypes": dtypes.into_iter().collect::<Vec<_>>(),
                 "kinds": kinds.into_iter().collect::<Vec<_>>(),
+                "status": status,
             }));
         }
     }
@@ -506,13 +523,27 @@ fn capabilities_view(
 /// `spacemit-triton` are different ids — so Track C needs no alias table.
 fn runtime_dtypes(w: &ObservedWorker, runtime: &str) -> Option<Vec<String>> {
     let declared = crate::runtimes::declarations(&w.worker);
-    let decl = declared.iter().find(|decl| decl.id == runtime)?;
-    decl.ready.then(|| {
-        decl.dtypes
+    // Duplicate declarations of one runtime id merge by union (same fixed rule
+    // as the /runtimes catalog); never silently keep the first declaration.
+    let matching: Vec<&RuntimeDecl> = declared.iter().filter(|decl| decl.id == runtime).collect();
+    if matching.is_empty() {
+        return None;
+    }
+    matching.iter().any(|decl| decl.ready).then(|| {
+        matching
             .iter()
-            .map(|dtype| dtype.as_str().to_string())
+            .flat_map(|decl| decl.dtypes.iter().map(|dtype| dtype.as_str().to_string()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     })
+}
+/// Declared `toolchain.status` for one runtime id on this registration, worst
+/// wins (the axis only degrades). Display-only: it never gates admission.
+fn runtime_status(w: &ObservedWorker, runtime: &str) -> Option<&'static str> {
+    let declared = crate::runtimes::declarations(&w.worker);
+    crate::runtimes::aggregate_status(declared.iter().filter(|decl| decl.id == runtime))
+        .map(|status| status.as_str())
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,6 +1069,63 @@ mod tests {
             capabilities_view(&[], &BTreeSet::new(), false)["worker_auth"],
             "open"
         );
+    }
+
+    #[test]
+    fn capabilities_show_the_worst_declared_toolchain_status() {
+        // `toolchain.status` is display metadata (FINAL §2.4): the cell carries
+        // the worst status among online declarations and never changes how many
+        // dtypes/kinds the cell advertises.
+        let mut stable = runtime_decl("triton", true, &["float32"]);
+        stable["toolchain"] = json!({"status": "stable"});
+        let mut dev = runtime_decl("triton", true, &["float16"]);
+        dev["toolchain"] = json!({"status": "dev"});
+        let down = with_runtimes(
+            worker(
+                "w-down",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([stable, dev]),
+        );
+        let view = capabilities_view(&[down], &BTreeSet::new(), false);
+        let cell = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["runtime"] == "triton" && item["backend"] == "k3")
+            .unwrap();
+        assert_eq!(cell["status"], "dev", "worst declared status wins");
+        assert_eq!(
+            cell["dtypes"],
+            json!(["float16", "float32"]),
+            "duplicate declarations still merge capability sets"
+        );
+        // A registration without toolchain.status stays null (legacy data).
+        let plain = with_runtimes(
+            worker(
+                "w-plain",
+                "k3",
+                1,
+                true,
+                false,
+                true,
+                json!({"ops":["add"],"dtypes":["float32"]}),
+            ),
+            json!([runtime_decl("triton", true, &["float32"])]),
+        );
+        let view = capabilities_view(&[plain], &BTreeSet::new(), false);
+        let cell = view["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["runtime"] == "triton" && item["backend"] == "k3")
+            .unwrap();
+        assert!(cell["status"].is_null());
     }
 
     #[test]

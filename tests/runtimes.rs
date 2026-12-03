@@ -197,3 +197,138 @@ async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
         .unwrap();
     assert_eq!(bad.status(), 400);
 }
+#[tokio::test]
+async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
+    // One registration repeats the same runtime id with two versions, both
+    // marked default. The manager must keep serving the union (no crash, no
+    // silent first-wins) and expose the ambiguity with a machine-readable
+    // reason (FINAL §2.2 / R08 duplicate handling).
+    let (_temp, base, _m) = start().await;
+    let c = reqwest::Client::new();
+    let mut body = worker(
+        "rvbench-worker-k3-dup",
+        None,
+        Some(json!([{"context": "x100", "runtime": "triton", "capacity": 2}])),
+    );
+    body["runtimes"] = json!([
+        {
+            "id": "triton",
+            "version": "0.3.1",
+            "ready": true,
+            "source_kinds": ["python", "triton"],
+            "ops": ["add"],
+            "dtypes": ["float32"],
+            "entry": {"abi": "python", "symbol": "candidate"},
+            "toolchain": {"status": "stable"},
+            "default": true
+        },
+        {
+            "id": "triton",
+            "version": "0.3.7",
+            "ready": false,
+            "source_kinds": ["python"],
+            "ops": ["abs"],
+            "dtypes": ["float16"],
+            "entry": {"abi": "python", "symbol": "candidate"},
+            "toolchain": {"status": "dev"},
+            "default": true
+        },
+    ]);
+    let response = c
+        .post(format!("{base}/cluster/workers/register"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let page: Value = c
+        .get(format!("{base}/runtimes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "triton")
+        .unwrap();
+    assert_eq!(item["versions"], json!(["0.3.1", "0.3.7"]));
+    assert_eq!(item["ops"], json!(["abs", "add"]));
+    assert_eq!(item["dtypes"], json!(["float16", "float32"]));
+    assert_eq!(item["statuses"], json!(["dev", "stable"]));
+    assert_eq!(
+        item["status"], "dev",
+        "aggregate status only degrades, never upgrades"
+    );
+    assert_eq!(item["defaults"], json!(["0.3.1", "0.3.7"]));
+    assert_eq!(item["slots"], 2, "duplicate declarations count slots once");
+    let issues = item["declaration_issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2);
+    let duplicate = issues
+        .iter()
+        .find(|issue| issue["kind"] == "duplicate-runtime-id")
+        .unwrap();
+    assert_eq!(duplicate["worker_id"], "rvbench-worker-k3-dup");
+    assert_eq!(duplicate["runtime_id"], "triton");
+    assert_eq!(duplicate["count"], 2);
+    assert!(
+        duplicate["reason"].as_str().unwrap().contains("不静默"),
+        "the reason must explain the fixed dedupe rule: {duplicate}"
+    );
+    let defaults = issues
+        .iter()
+        .find(|issue| issue["kind"] == "multiple-defaults")
+        .unwrap();
+    assert_eq!(defaults["default_versions"], json!(["0.3.1", "0.3.7"]));
+    // The single-runtime endpoint carries the same observable issues.
+    let one: Value = c
+        .get(format!("{base}/runtimes/triton"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one["declaration_issues"], item["declaration_issues"]);
+    // A well-formed registration declares no duplicate/default ambiguity.
+    let clean = worker(
+        "rvbench-worker-k3-clean",
+        Some(json!([runtime(
+            "llvm",
+            "1.0.0",
+            json!(["c"]),
+            json!(["add"]),
+            json!(["float32"]),
+        )])),
+        None,
+    );
+    assert!(
+        c.post(format!("{base}/cluster/workers/register"))
+            .json(&clean)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let page: Value = c
+        .get(format!("{base}/runtimes"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let llvm = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "llvm")
+        .unwrap();
+    assert_eq!(llvm["declaration_issues"], json!([]));
+    assert_eq!(llvm["statuses"], json!([]));
+    assert!(llvm["status"].is_null());
+}

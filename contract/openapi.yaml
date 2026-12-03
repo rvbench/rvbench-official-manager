@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "rvbench-manager",
-    "version": "1.6.0",
-    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md. v1.7 (identity v2, W70+W71) opens backend identity (k1/k3 stay historical, new chips use <vendor>-<chip>) and moves the display axis to wire runtime ids (llvm / triton): /console/capabilities columns are the llvm/triton display seed plus every runtime id a worker declared in runtimes[] (or its environment.runtimes mirror), unknown ids keep the verbatim value and carry known/label markers; /console/facilities rows carry known/label; /results rows carry the additive runtime stamp ({id, version}, unattributed when unresolvable) and /console/bootstrap recent rows show the runtime id (an em dash when the stored data predates runtime attribution); the deprecated implementation axis is deleted with no aliases and no dual read."
+    "version": "1.8.0",
+    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md. v1.7 (identity v2, W70+W71) opens backend identity (k1/k3 stay historical, new chips use <vendor>-<chip>) and moves the display axis to wire runtime ids (llvm / triton): /console/capabilities columns are the llvm/triton display seed plus every runtime id a worker declared in runtimes[] (or its environment.runtimes mirror), unknown ids keep the verbatim value and carry known/label markers; /console/facilities rows carry known/label; /results rows carry the additive runtime stamp ({id, version}, unattributed when unresolvable) and /console/bootstrap recent rows show the runtime id (an em dash when the stored data predates runtime attribution); the deprecated implementation axis is deleted with no aliases and no dual read. v1.8 (R08, wire 1.4.0 / W71 C4) makes the leaderboard comparable across runtime versions: both /leaderboard groupings bucket by the exact observed runtime implementation version (evaluation.json.runtime_version, i.e. program.json.runtime.version) instead of major.minor, so different implementations never share a ranking; /results rows carry the same observed version in the additive runtime stamp. Speedup is taken from evaluation.details.reference_samples_ms (reference median / samples median), median_ms is always derived from samples_ms, and both degrade to absent fields when old data lacks them. Runtime status is bucketed: stable rows plus legacy rows without a status (labelled unknown) are ranked, while dev / not-ready / qemu results never enter the formal board (qemu is forced to dev). GET /runtimes exposes toolchain.status (status/statuses/defaults) and records ambiguous duplicate declarations (duplicate-runtime-id / multiple-defaults) with a fixed dedupe rule and an observable reason instead of silently keeping the first declaration. All v1.8 changes are additive to the wire contract; legacy records keep their old shape and stay visible."
   },
   "security": [],
   "tags": [
@@ -248,7 +248,7 @@
       "get": {
         "operationId": "listRuntimes",
         "summary": "Runtime 目录：聚合所有已注册 worker 的 runtimes[]",
-        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。声明来源是 wire runtimes[]，或其 environment.runtimes 镜像（worker engine 为旧 manager 双写的那份）；两者都没有的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
+        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。status/statuses 来自 runtimes[].toolchain.status（INTERFACES §5，仅展示；组聚合取最差，stable -> dev -> not-ready 只降不升），defaults 列出 default=true 的版本。同一 worker 重复声明同一 runtime id 时按固定规则幂等合并（版本/能力取并集，slots 只计一次），歧义写入 declaration_issues（duplicate-runtime-id / multiple-defaults，含 worker_id、版本与 reason），绝不静默取第一个声明。声明来源是 wire runtimes[]，或其 environment.runtimes 镜像（worker engine 为旧 manager 双写的那份）；两者都没有的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
         "security": [],
         "responses": {
           "200": {
@@ -638,7 +638,7 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Success；items[] 在协议 ResultEntry 之上追加 runtime 戳 {id, version}（version 仅来自 evaluation.details.runtime，由请求推导时为 null）。",
+            "description": "Success；items[] 是协议 ResultEntry，runtime 戳 {id, version} 的 version 取观测值 evaluation.details.runtime_version（FINAL §5.7，即 program.json.runtime.version）或 runtime 指纹里的版本，由请求推导时为 null（显式 unattributed，不冒充观测）。performance 行的 median_ms 只由 details.samples_ms 计算、reference_median_ms 只由 details.reference_samples_ms 计算；旧数据缺字段时对应字段省略，不报错、不回落平均值。",
             "content": {
               "application/json": {
                 "schema": {
@@ -734,7 +734,7 @@
         "security": [],
         "responses": {
           "200": {
-            "description": "Success；group_by=runtime 时返回 RuntimeLeaderboardPage。",
+            "description": "Success；两种分组都按观测 runtime 版本精确分桶，不同实现版本不混桶（旧数据无版本时 group_id 以 * 结尾、runtime.version=null，显式 unattributed）。正式榜只收录 status=stable 与旧数据（status 缺失 -> unknown）；dev / not-ready / qemu（强制 dev）的条目被排除并计入 excluded，policy 说明该规则。默认分组的 group_id 在未发生拆桶时保持 wire 原值，需要拆桶时才追加 |{runtime.id}|{version 或 *} 后缀。group_by=runtime 时返回 RuntimeLeaderboardPage，组内 entry 保留 wire speedup（reference_samples_ms 中位数 / samples_ms 中位数）与 reference_median_ms；旧数据缺 reference_samples_ms 时 speedup 省略而非置 0。",
             "content": {
               "application/json": {
                 "schema": {
@@ -788,7 +788,7 @@
             "name": "group_by",
             "in": "query",
             "required": false,
-            "description": "backend = 现有分组（默认，响应不变）；runtime = 按 (backend, runtime.id, major.minor) 重新分组，无法归属的结果进入 unattributed 组。",
+            "description": "backend = 历史分组（默认，响应结构不变，但组内同样按观测 runtime 版本拆分并按 formal status 过滤）；runtime = 按 (workload, runtime.id, 观测版本, status) 重新分组，版本取 evaluation.runtime_version 精确值，无法归属的结果进入 runtime.version=null 的 unattributed 组。",
             "schema": {
               "type": "string",
               "enum": [
@@ -2773,7 +2773,7 @@
       "get": {
         "operationId": "consoleCapabilities",
         "summary": "运行时 × 后端可用性矩阵",
-        "description": "矩阵 = runtime id 列 × backend 列（v1.7 / PLAN §9.2 C3+C4）。runtime 列 = 展示 seed {llvm, triton} ∪ 各 worker 在 runtimes[]（或 environment.runtimes 镜像）里声明的 runtime id；backend 列 = 展示 seed {k1, k3} ∪ 注册值。未知 runtime/backend 原样展示并带 known=false 与 label 标记，不 panic、不做别名（旧 spacemit-* 不会点亮 llvm/triton 列）。无在线 worker 声明该 runtime 的格子 available=false 且 reason 非空。能力只从 runtimes[] 声明聚合，已删除的 environment.implementations 轴不再读取。worker_auth 告知前端机器注册的认证口径。\n",
+        "description": "矩阵 = runtime id 列 × backend 列（v1.7 / PLAN §9.2 C3+C4）。runtime 列 = 展示 seed {llvm, triton} ∪ 各 worker 在 runtimes[]（或 environment.runtimes 镜像）里声明的 runtime id；backend 列 = 展示 seed {k1, k3} ∪ 注册值。未知 runtime/backend 原样展示并带 known=false 与 label 标记，不 panic、不做别名（旧 spacemit-* 不会点亮 llvm/triton 列）。无在线 worker 声明该 runtime 的格子 available=false 且 reason 非空。能力只从 runtimes[] 声明聚合，已删除的 environment.implementations 轴不再读取。v1.8 起每个格子追加 status（在线 worker 申报的 toolchain.status 最差值，仅展示、不参与准入；未申报为 null）。worker_auth 告知前端机器注册的认证口径。\n",
         "tags": [
           "console"
         ],
@@ -3693,6 +3693,20 @@
               "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobKind"
             },
             "description": "该 runtime 下可跑的 kind 并集。"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "stable",
+              "dev",
+              "not-ready",
+              "unknown",
+              null
+            ],
+            "description": "v1.8：在线 worker 对 (runtime, backend) 申报的 runtimes[].toolchain.status 的最差值；仅展示，不参与准入，未上报时为 null。"
           }
         }
       },
@@ -3988,6 +4002,93 @@
               "type": "string"
             },
             "description": "声明该 id 的 worker_id，去重升序。"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "stable",
+              "dev",
+              "not-ready",
+              "unknown",
+              null
+            ],
+            "description": "runtimes[].toolchain.status 的最差值（只降不升）；没有任何声明上报该字段时为 null。仅展示，不参与准入。"
+          },
+          "statuses": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "声明中出现过的 toolchain.status，去重升序。"
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+            },
+            "description": "被声明为 default=true 的版本，去重升序；多个版本说明存在歧义（见 declaration_issues）。"
+          },
+          "declaration_issues": {
+            "type": "array",
+            "description": "同一 worker 对同一 runtime id 的歧义声明记录；为空表示无歧义。",
+            "items": {
+              "$ref": "#/components/schemas/RuntimeDeclarationIssue"
+            }
+          }
+        }
+      },
+      "RuntimeDeclarationIssue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "worker_id",
+          "runtime_id",
+          "kind",
+          "count",
+          "versions",
+          "default_versions",
+          "reason"
+        ],
+        "properties": {
+          "worker_id": {
+            "type": "string"
+          },
+          "runtime_id": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "duplicate-runtime-id",
+              "multiple-defaults"
+            ],
+            "description": "duplicate-runtime-id = 同一 worker 对同一 id 重复声明（含同版本重复）；multiple-defaults = 同一 id 有多个 default=true。"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 2
+          },
+          "versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "该 id 被声明的全部版本，去重升序。"
+          },
+          "default_versions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "其中 default=true 的版本。"
+          },
+          "reason": {
+            "type": "string",
+            "description": "人类可读歧义原因（固定去重规则说明）。"
           }
         }
       },
@@ -4008,7 +4109,7 @@
               "string",
               "null"
             ],
-            "description": "结果指纹里的版本；仅由请求推导时为 null。"
+            "description": "观测到的 runtime 实现版本（evaluation.runtime_version / program.json.runtime.version），精确值即分桶粒度；仅由请求推导或旧数据无版本时为 null（显式 unattributed）。"
           }
         }
       },
@@ -4059,14 +4160,22 @@
         "properties": {
           "group_id": {
             "type": "string",
-            "description": "{backend}|{runtime.id}|{major.minor}；无版本时 major.minor 为 *。"
+            "description": "{workload}|{runtime.id}|{观测版本}；无观测版本时为 *。version 是精确桶身份，不同实现版本不混桶。"
           },
           "backend": {
             "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
           },
           "runtime": {
             "$ref": "#/components/schemas/RuntimeStamp",
-            "description": "组身份只到 major.minor；version 取该组最先观测到的完整版本。"
+            "description": "该桶的观测 runtime 身份；version 为 null 表示旧数据无观测版本（unattributed）。"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "stable",
+              "unknown"
+            ],
+            "description": "该桶的 formal status：stable = 结果自报 stable；unknown = 旧数据无 status 字段（保留兼容）。dev / not-ready / qemu 桶已被排除，不会出现。"
           },
           "entries": {
             "type": "array",

@@ -6,7 +6,7 @@
 
 RISC-V 算子评测的控制面服务。统一接收 `JobRequest`，维护队列与 worker 注册，做准入匹配、原子授予、租约与结果账本，并提供观测汇总与四标签页控制台。
 
-独立可运行：只依赖 [`rvbench-protocol`](https://github.com/rvbench/rvbench-core-rust)，与 worker 之间没有共享代码。worker 在 `manager: null` 时也能单独工作，接上本服务后由本服务分配任务。
+独立可运行：只依赖 [`rvbench-worker-contract`](https://github.com/rvbench/rvbench-worker-core)（原 `rvbench-protocol` crate，三拆后更名；Cargo 依赖键仍叫 `rvbench-protocol`），与 worker 之间没有共享代码。worker 在 `manager: null` 时也能单独工作，接上本服务后由本服务分配任务。
 
 ## 职责边界
 
@@ -44,11 +44,32 @@ worker 送上来的 `hardware` 块若不合 schema，只把该块置空并写警
 存储上不加宽表：`Store<T>` 是单快照 JSON，没有 `jobs` 表可加列；排序与聚合在内存里做，
 规模受单实例账本限制，与现有的 `/results`、`/leaderboard` 一致。
 
+## 榜单口径（wire 1.4.0 / contract v1.8，R08）
+
+榜单只按同一 `(board, backend, op, shape, dtype, seed, environment)` 内的**精确 runtime
+实现版本**分组：版本取 `evaluation.json.runtime_version`（即 `program.json.runtime.version`，
+FINAL §5.7），不再用 major.minor 合并不同实现；旧数据没有观测版本时 `runtime.version=null`，
+`group_id` 以 `*` 结尾，显式标为 unattributed 而不是混入某个版本桶。
+
+| 轴 | 规则 |
+|---|---|
+| 版本 | 精确版本分桶；`/results` 的 runtime 戳同样写观测版本，由请求推导时不冒充 |
+| speedup | `reference_samples_ms` 中位数 / `samples_ms` 中位数（wire 投影计算）；缺 reference 的旧数据省略该字段，不置 0、不报错 |
+| median | 只由 `samples_ms` 计算；worker 禁止只上报平均值或预聚合 |
+| status | `stable` 与旧数据（缺字段 -> `unknown`）进正式榜；`dev` / `not-ready` / qemu（强制 dev）被排除并计入 `excluded` |
+| toolchain.status | 只在 `/runtimes`（`status`/`statuses`）与 `/console/capabilities`（cell `status`）展示，不参与准入 |
+
+同一 worker 重复声明同一 runtime id / 多个 `default=true` 时：版本、能力、状态取并集，
+slots 每个 worker 只计一次；歧义写进 `/runtimes` 条目的 `declaration_issues`
+（`duplicate-runtime-id` / `multiple-defaults`，带 worker、版本与 reason），不静默取第一个声明。
+
+
 ## 目录
 
 ```text
 src/lib.rs              HTTP 服务、队列、准入、授予、账本
 src/observability.rs    /metrics、观测汇总、HTTP SD、range、results、leaderboard
+src/runtimes.rs         /runtimes 目录、结果 runtime 观测戳、status 轴与重复声明诊断
 webui/                  静态页面：K3 监控面板 dashboard.html 与历史设计稿
 contract/openapi.yaml   本服务 HTTP 接口（引用主仓共享 schema）
 contract/state-machine.md  作业生命周期约定
@@ -88,7 +109,11 @@ cargo clippy --all-targets --locked -- -D warnings
 
 ## 协议的来源
 
-`rvbench-protocol` 以 git 依赖固定在 `Cargo.toml` 的 `rev`。升级协议时改 `rev` 并重新 `cargo update -p rvbench-protocol`，不要在本地改依赖源码。
+wire 合同以 git 依赖固定在 `Cargo.toml` 的 `rev`：依赖键是 `rvbench-protocol`，实际包是
+[`rvbench-worker-core`](https://github.com/rvbench/rvbench-worker-core) 仓里的
+`crates/worker-contract`（`package = "rvbench-worker-contract"`，wire 1.4.0 / 4ae4f49）。
+三拆后 contract crate 不再携带 UI，`/ui` 的内嵌控制台来自同仓 `rvbench-worker-webui`。
+升级协议时改 `rev`（两个依赖一起改）并重新 `cargo update`，不要在本地改依赖源码。
 
 wire 正本在主仓 [`rvbench/contracts/openapi.json`](https://github.com/rvbench/rvbench/blob/main/contracts/openapi.json)；本仓 `contract/openapi.yaml` 用 raw URL 以 `$ref` 引用它，不自带副本。接口变更顺序：改正本 → 同步协议仓 → 重新生成类型 → conformance 测试 → 实现。
 
@@ -97,6 +122,6 @@ wire 正本在主仓 [`rvbench/contracts/openapi.json`](https://github.com/rvben
 | 仓库 | 内容 |
 |---|---|
 | `rvbench` | CLI、运维工具、schema 与 wire 正本、示例评测集 |
-| [`rvbench-core-rust`](https://github.com/rvbench/rvbench-core-rust) | `rvbench-protocol`：生成类型、校验、canonical JSON、事务存储、内嵌控制台 |
+| [`rvbench-worker-core`](https://github.com/rvbench/rvbench-worker-core) | `rvbench-worker-contract`（原 `rvbench-protocol`）：wire 生成类型、校验、canonical JSON、事务存储、console 投影；`rvbench-worker-webui`：`/ui` 内嵌控制台 |
 | `rvbench-spacemit-worker` | 板端执行服务 |
 | `rvbench-official-suites` | 完整官方评测集 |

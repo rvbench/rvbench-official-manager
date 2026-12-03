@@ -75,7 +75,8 @@ pub async fn leaderboard(
     Query(q): Query<LeaderboardQuery>,
     Query(group): Query<GroupBy>,
 ) -> Result<Json<Value>, ApiError> {
-    // `backend` is the historical grouping and stays byte-for-byte the same.
+    // `backend` is the historical grouping and keeps its shape; the runtime
+    // identity/version/status columns are added on top of both groupings.
     let runtime_grouped = match group.group_by.as_deref().unwrap_or("backend") {
         "backend" => false,
         "runtime" => true,
@@ -91,25 +92,22 @@ pub async fn leaderboard(
         ));
     }
     let page = m.console.leaderboard(q)?;
-    if metric != LeaderboardQueryMetric::Latency {
-        let ids = page
-            .groups
-            .iter()
-            .flat_map(|group| group.entries.iter().map(|entry| entry.job.job_id.clone()))
-            .collect();
-        let records = records_for(&m, ids).await?;
-        return Ok(Json(metric_board(page, &metric, &records)?));
-    }
-    if !runtime_grouped {
-        return Ok(Json(serde_json::to_value(&page).map_err(ApiError::bad)?));
-    }
+    // The durable record is the only place the observed runtime version
+    // (evaluation.runtime_version) and the evaluation status live, so every
+    // board path resolves the identities from it.
     let ids = page
         .groups
         .iter()
         .flat_map(|group| group.entries.iter().map(|entry| entry.job.job_id.clone()))
         .collect();
-    let stamps = stamps_for(&m, ids).await?;
-    Ok(Json(runtime_board(page, &stamps)?))
+    let records = records_for(&m, ids).await?;
+    if metric != LeaderboardQueryMetric::Latency {
+        return Ok(Json(metric_board(page, &metric, &records)?));
+    }
+    if !runtime_grouped {
+        return Ok(Json(version_board(page, &records)?));
+    }
+    Ok(Json(runtime_board(page, &records)?))
 }
 /// One hardware value per job, read from the durable record so the ranking sees
 /// exactly what the worker measured. `None` means "not rankable": missing
@@ -142,8 +140,64 @@ async fn records_for(
         })
         .await
 }
-/// Re-rank every group by one hardware metric. Entries without a value are
-/// dropped rather than ranked last: a zero would read as "measured, and worst".
+/// Group identity after adding the observed runtime version. The wire group id
+/// is a digest that already includes the request-side runtime stamp; appending
+/// the observed identity keeps the historical hash visible while never letting
+/// two implementations share one bucket.
+fn version_group_id(workload: &str, id: &str, version: Option<&str>) -> String {
+    format!("{workload}|{id}|{}", version.unwrap_or("*"))
+}
+/// One bucket of ranked rows for an observed runtime version.
+struct RuntimeBucket {
+    stamp: runtimes::Stamp,
+    entries: Vec<(f64, Value)>,
+}
+/// Emit one split bucket. `rewrite_group` is false when the wire group was not
+/// actually subdivided, so untouched legacy boards keep their historical
+/// `group_id` byte-for-byte; splitting always records the version suffix.
+fn rank_and_emit(
+    template: &Value,
+    workload: &str,
+    mut bucket: RuntimeBucket,
+    ascending: bool,
+    rewrite_group: bool,
+) -> Value {
+    bucket.entries.sort_by(|a, b| {
+        let order = if ascending {
+            a.0.total_cmp(&b.0)
+        } else {
+            b.0.total_cmp(&a.0)
+        };
+        order.then(
+            a.1["job"]["job_id"]
+                .as_str()
+                .cmp(&b.1["job"]["job_id"].as_str()),
+        )
+    });
+    for (rank, (_, row)) in bucket.entries.iter_mut().enumerate() {
+        row["rank"] = json!(rank + 1);
+    }
+    let mut group = template.clone();
+    if rewrite_group {
+        group["group_id"] = json!(version_group_id(
+            workload,
+            &bucket.stamp.id,
+            bucket.stamp.version.as_deref()
+        ));
+    }
+    group["runtime"] = stamp_value(Some(&bucket.stamp));
+    group["entries"] = json!(
+        bucket
+            .entries
+            .into_iter()
+            .map(|(_, row)| row)
+            .collect::<Vec<_>>()
+    );
+    group
+}
+/// Re-rank every group by one hardware metric, split by observed runtime
+/// version, and keep only formal runs. Entries without a value are dropped
+/// rather than ranked last: a zero would read as "measured, and worst".
 fn metric_board(
     page: LeaderboardPage,
     metric: &LeaderboardQueryMetric,
@@ -153,57 +207,100 @@ fn metric_board(
     let mut groups = Vec::new();
     let mut excluded = page.excluded;
     for group in page.groups {
+        let workload = group.group_id.clone();
         let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
-        let mut rows = Vec::new();
+        let mut buckets = BTreeMap::<(String, Option<String>), RuntimeBucket>::new();
         for entry in group.entries {
-            let value = jobs
-                .get(&entry.job.job_id)
-                .and_then(|job| metric_value(job, metric));
-            match value {
-                Some(value) => {
-                    let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
-                    row["metric"] = json!({"id": metric.as_str(), "value": value});
-                    rows.push((value, row));
-                }
-                None => excluded += 1,
-            }
-        }
-        rows.sort_by(|a, b| {
-            let order = if descending {
-                b.0.total_cmp(&a.0)
-            } else {
-                a.0.total_cmp(&b.0)
+            let Some(job) = jobs.get(&entry.job.job_id) else {
+                excluded += 1;
+                continue;
             };
-            order.then(
-                a.1["job"]["job_id"]
-                    .as_str()
-                    .cmp(&b.1["job"]["job_id"].as_str()),
-            )
-        });
-        if rows.is_empty() {
-            continue;
+            if !runtimes::job_status(job).is_formal() {
+                excluded += 1;
+                continue;
+            }
+            let Some(value) = metric_value(job, metric) else {
+                excluded += 1;
+                continue;
+            };
+            let stamp = runtimes::stamp(job);
+            let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
+            row["metric"] = json!({"id": metric.as_str(), "value": value});
+            row["job"]["runtime"] = stamp_value(Some(&stamp));
+            buckets
+                .entry((stamp.id.clone(), stamp.version.clone()))
+                .or_insert_with(|| RuntimeBucket {
+                    stamp,
+                    entries: Vec::new(),
+                })
+                .entries
+                .push((value, row));
         }
-        let mut group = template;
-        let entries: Vec<Value> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(rank, (_, mut row))| {
-                row["rank"] = json!(rank + 1);
-                row
-            })
-            .collect();
-        group["entries"] = json!(entries);
-        groups.push(group);
+        let rewrite = buckets.len() > 1;
+        for (_, bucket) in buckets {
+            groups.push(rank_and_emit(
+                &template, &workload, bucket, descending, rewrite,
+            ));
+        }
     }
     Ok(json!({
         "generated_at": page.generated_at,
         "excluded": excluded,
         "policy": format!(
-            "same-board-and-environment; verified-in-run; latest-per-runtime; {}-{}; unstable-and-unmeasured-excluded",
+            "same-board-and-environment; verified-in-run; latest-per-runtime; exact-runtime-version; stable-and-legacy-only; {}-{}; unstable-and-unmeasured-excluded",
             metric.as_str(),
             if descending { "descending" } else { "ascending" }
         ),
         "metric": metric.as_str(),
+        "groups": groups,
+    }))
+}
+/// Default (`group_by=backend`) latency board: keep the wire grouping, then
+/// split each group by the observed runtime version so two implementations
+/// never share a ranking, and drop non-formal runs (dev / not-ready / qemu).
+fn version_board(
+    page: LeaderboardPage,
+    jobs: &BTreeMap<String, JobRecord>,
+) -> Result<Value, ApiError> {
+    let mut groups = Vec::new();
+    let mut excluded = page.excluded;
+    for group in page.groups {
+        let workload = group.group_id.clone();
+        let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
+        let mut buckets = BTreeMap::<(String, Option<String>), RuntimeBucket>::new();
+        for entry in group.entries {
+            let Some(job) = jobs.get(&entry.job.job_id) else {
+                excluded += 1;
+                continue;
+            };
+            if !runtimes::job_status(job).is_formal() {
+                excluded += 1;
+                continue;
+            }
+            let stamp = runtimes::stamp(job);
+            // The wire ranking only contains entries with a median, but never
+            // panic on a hand-built/old page: unranked rows sort last.
+            let median = entry.job.median_ms.unwrap_or(f64::INFINITY);
+            let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
+            row["job"]["runtime"] = stamp_value(Some(&stamp));
+            buckets
+                .entry((stamp.id.clone(), stamp.version.clone()))
+                .or_insert_with(|| RuntimeBucket {
+                    stamp,
+                    entries: Vec::new(),
+                })
+                .entries
+                .push((median, row));
+        }
+        let rewrite = buckets.len() > 1;
+        for (_, bucket) in buckets {
+            groups.push(rank_and_emit(&template, &workload, bucket, true, rewrite));
+        }
+    }
+    Ok(json!({
+        "generated_at": page.generated_at,
+        "excluded": excluded,
+        "policy": "same-board-and-environment; verified-in-run; latest-per-runtime; exact-runtime-version; stable-and-legacy-only; median-ascending",
         "groups": groups,
     }))
 }
@@ -288,73 +385,90 @@ fn flatten(hardware: &HardwareMetrics) -> Vec<Value> {
     }
     rows
 }
-/// Subdivide every workload group by runtime. A ranking is only meaningful for
-/// the same op/shape/dtype/seed on the same board, so the workload key is kept
-/// and the runtime dimension is added on top. Rows with no attributable runtime
-/// land in the `unattributed` bucket instead of being dropped.
+/// Subdivide every workload group by runtime id + exact observed version +
+/// status. A ranking is only meaningful for the same op/shape/dtype/seed on the
+/// same board, so the workload key is kept and the runtime identity is added on
+/// top. Rows with no attributable identity land in the `unattributed` bucket
+/// instead of being dropped; dev/not-ready runs never enter the formal board.
 fn runtime_board(
     page: LeaderboardPage,
-    stamps: &BTreeMap<String, runtimes::Stamp>,
+    jobs: &BTreeMap<String, JobRecord>,
 ) -> Result<Value, ApiError> {
-    struct Bucket {
-        version: Option<String>,
-        entries: Vec<Value>,
-    }
-    let mut buckets = BTreeMap::<(String, String, Option<String>), (Value, Bucket)>::new();
+    let mut buckets = BTreeMap::<
+        (String, String, Option<String>, runtimes::Status),
+        (Value, RuntimeBucket),
+    >::new();
+    let mut excluded = page.excluded;
     for group in page.groups {
         let workload = group.group_id.clone();
         let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
         for entry in group.entries {
-            let stamp = stamps.get(&entry.job.job_id);
-            let (id, version, minor) = match stamp {
-                Some(s) => (s.id.clone(), s.version.clone(), s.major_minor()),
-                None => (runtimes::UNATTRIBUTED.to_string(), None, None),
+            let Some(job) = jobs.get(&entry.job.job_id) else {
+                excluded += 1;
+                continue;
             };
+            let status = runtimes::job_status(job);
+            if !status.is_formal() {
+                excluded += 1;
+                continue;
+            }
+            let stamp = runtimes::stamp(job);
+            let median = entry.job.median_ms.unwrap_or(f64::INFINITY);
             let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
-            row["job"]["runtime"] = stamp_value(stamp);
+            row["job"]["runtime"] = stamp_value(Some(&stamp));
             buckets
-                .entry((workload.clone(), id, minor))
+                .entry((
+                    workload.clone(),
+                    stamp.id.clone(),
+                    stamp.version.clone(),
+                    status,
+                ))
                 .or_insert_with(|| {
                     (
                         template.clone(),
-                        Bucket {
-                            version,
+                        RuntimeBucket {
+                            stamp,
                             entries: Vec::new(),
                         },
                     )
                 })
                 .1
                 .entries
-                .push(row);
+                .push((median, row));
         }
     }
     let mut groups = Vec::new();
-    for ((workload, id, minor), (mut group, mut bucket)) in buckets {
+    for ((workload, id, version, status), (template, mut bucket)) in buckets {
         bucket.entries.sort_by(|a, b| {
-            let left = a["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
-            let right = b["job"]["median_ms"].as_f64().unwrap_or(f64::INFINITY);
-            left.total_cmp(&right).then(
-                a["job"]["job_id"]
+            a.0.total_cmp(&b.0).then(
+                a.1["job"]["job_id"]
                     .as_str()
-                    .cmp(&b["job"]["job_id"].as_str()),
+                    .cmp(&b.1["job"]["job_id"].as_str()),
             )
         });
-        for (rank, row) in bucket.entries.iter_mut().enumerate() {
+        for (rank, (_, row)) in bucket.entries.iter_mut().enumerate() {
             row["rank"] = json!(rank + 1);
         }
-        group["group_id"] = json!(format!(
-            "{workload}|{id}|{}",
-            minor.as_deref().unwrap_or("*")
-        ));
-        group["runtime"] = json!({"id": id, "version": bucket.version});
-        group["entries"] = json!(bucket.entries);
+        let mut group = template;
+        group["group_id"] = json!(version_group_id(&workload, &id, version.as_deref()));
+        group["runtime"] = stamp_value(Some(&bucket.stamp));
+        // Status is a display/bucket marker here: non-formal statuses were
+        // dropped above, so this is `stable` or the legacy `unknown`.
+        group["status"] = json!(status.as_str());
+        group["entries"] = json!(
+            bucket
+                .entries
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect::<Vec<_>>()
+        );
         groups.push(group);
     }
     Ok(json!({
         "generated_at": page.generated_at,
-        "excluded": page.excluded,
+        "excluded": excluded,
         "group_by": "runtime",
-        "policy": "same-workload; same-runtime; verified-in-run; latest-per-runtime; median-ascending",
+        "policy": "same-workload; same-runtime-version; verified-in-run; latest-per-runtime; stable-and-legacy-only; median-ascending",
         "groups": groups,
     }))
 }
@@ -1007,41 +1121,289 @@ mod tests {
             "证据本身必须留下"
         );
     }
-    #[test]
-    fn runtime_grouping_keeps_the_workload_key_and_splits_by_runtime() {
-        let mut same_workload = ranking("w1", ranked("a", 2.0));
-        same_workload["entries"] = json!([ranked("a", 2.0), ranked("b", 3.0)]);
-        let other = ranking("w2", ranked("d", 4.0));
-        let page: LeaderboardPage = serde_json::from_value(json!({
+    /// A stored result carrying the observed runtime identity/status the
+    /// evaluation wrote (FINAL §5.7): `runtime`, `runtime_version`, `status`.
+    fn observed_job(id: &str, version: Option<&str>, status: Option<&str>) -> JobRecord {
+        let mut job =
+            record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap());
+        job.job_id = id.into();
+        job.state = JobState::Done;
+        let mut details = json!({"correct": true});
+        details["runtime"] = json!("triton");
+        if let Some(version) = version {
+            details["runtime_version"] = json!(version);
+        }
+        if let Some(status) = status {
+            details["status"] = json!(status);
+        }
+        job.evaluation = Some(
+            serde_json::from_value(json!({
+                "status": "passed",
+                "details": details,
+                "artifacts": [],
+            }))
+            .unwrap(),
+        );
+        job
+    }
+    fn board_page(groups: Value) -> LeaderboardPage {
+        serde_json::from_value(json!({
             "generated_at": 1.0,
             "excluded": 0,
             "policy": "x",
-            "groups": [same_workload, other],
+            "groups": groups,
         }))
-        .unwrap();
-        let stamp = |version: Option<&str>| runtimes::Stamp {
-            id: "triton".into(),
-            version: version.map(str::to_string),
-        };
-        let mut stamps = BTreeMap::new();
-        stamps.insert("a".into(), stamp(Some("0.3.1")));
-        stamps.insert("b".into(), stamp(Some("0.3.7")));
-        let board = runtime_board(page, &stamps).unwrap();
+        .unwrap()
+    }
+    #[test]
+    fn runtime_grouping_keeps_the_workload_key_and_buckets_exact_version() {
+        let mut same_workload = ranking("w1", ranked("a", 2.0));
+        same_workload["entries"] = json!([ranked("a", 2.0), ranked("b", 3.0)]);
+        let other = ranking("w2", ranked("d", 4.0));
+        let page = board_page(json!([same_workload, other]));
+        let jobs = BTreeMap::from([
+            (
+                "a".to_string(),
+                observed_job("a", Some("0.3.1"), Some("stable")),
+            ),
+            (
+                "b".to_string(),
+                observed_job("b", Some("0.3.7"), Some("stable")),
+            ),
+            // Legacy row: no observed version -> explicit unattributed bucket.
+            (
+                "d".to_string(),
+                record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap()),
+            ),
+        ]);
+        let board = runtime_board(page, &jobs).unwrap();
         assert_eq!(board["group_by"], "runtime");
         let groups = board["groups"].as_array().unwrap();
-        assert_eq!(groups.len(), 2, "different workloads never merge");
-        assert_eq!(groups[0]["group_id"], "w1|triton|0.3");
+        assert_eq!(
+            groups.len(),
+            3,
+            "different workloads and versions never merge"
+        );
+        assert_eq!(groups[0]["group_id"], "w1|triton|0.3.1");
         assert_eq!(groups[0]["runtime"]["version"], "0.3.1");
+        assert_eq!(groups[0]["status"], "stable");
         assert_eq!(groups[0]["op"], "add");
         assert_eq!(groups[0]["shape"], json!([64, 64]));
-        let entries = groups[0]["entries"].as_array().unwrap();
-        assert_eq!(entries.len(), 2, "0.3.1 and 0.3.7 share major.minor");
+        assert_eq!(groups[0]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(groups[1]["group_id"], "w1|triton|0.3.7");
+        assert_eq!(groups[1]["runtime"]["version"], "0.3.7");
+        assert_eq!(groups[2]["group_id"], "w2|triton|*");
+        assert!(groups[2]["runtime"]["version"].is_null());
+        assert_eq!(groups[2]["status"], "unknown");
+        assert_eq!(groups[2]["entries"][0]["job"]["job_id"], "d");
+        for group in groups {
+            assert_eq!(group["entries"][0]["rank"], 1);
+            assert_eq!(
+                group["entries"][0]["job"]["runtime"]["version"],
+                group["runtime"]["version"]
+            );
+        }
+    }
+    #[test]
+    fn formal_board_excludes_dev_not_ready_and_qemu() {
+        let mut group = ranking("w1", ranked("a", 2.0));
+        group["entries"] = json!([
+            ranked("a", 2.0),
+            ranked("b", 3.0),
+            ranked("c", 4.0),
+            ranked("d", 5.0),
+        ]);
+        let page = board_page(json!([group]));
+        let mut qemu = observed_job("d", Some("0.3.1"), Some("stable"));
+        qemu.request.backend = "generic-qemu".into();
+        let jobs = BTreeMap::from([
+            (
+                "a".to_string(),
+                observed_job("a", Some("0.3.1"), Some("stable")),
+            ),
+            (
+                "b".to_string(),
+                observed_job("b", Some("0.3.1"), Some("dev")),
+            ),
+            ("c".to_string(), observed_job("c", Some("0.3.1"), None)),
+            ("d".to_string(), qemu),
+        ]);
+        let board = runtime_board(page.clone(), &jobs).unwrap();
+        let groups = board["groups"].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            2,
+            "stable + legacy unknown stay; dev/qemu never do"
+        );
+        let ids: Vec<&str> = groups
+            .iter()
+            .map(|g| g["entries"][0]["job"]["job_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(board["excluded"], 2, "b (dev) and d (qemu -> dev) excluded");
+        assert!(groups.iter().all(|g| g["status"] != "dev"));
+        // The default backend board applies the same formal rule and splits
+        // versions, so a dev entry can never share a ranking either.
+        let board = version_board(page, &jobs).unwrap();
+        let groups = board["groups"].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            1,
+            "stable + legacy stay in the same version bucket"
+        );
+        assert_eq!(groups[0]["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(groups[0]["entries"][0]["job"]["job_id"], "a");
+        assert_eq!(groups[0]["entries"][1]["job"]["job_id"], "c");
+        assert_eq!(board["excluded"], 2);
+        assert!(
+            board["policy"]
+                .as_str()
+                .unwrap()
+                .contains("stable-and-legacy-only")
+        );
+    }
+    #[test]
+    fn backend_board_splits_exact_versions_and_marks_legacy_rows() {
+        let mut group = ranking("w1", ranked("a", 2.0));
+        group["entries"] = json!([
+            ranked("a", 2.0),
+            ranked("b", 3.0),
+            ranked("c", 4.0),
+            ranked("e", 1.0),
+        ]);
+        let page = board_page(json!([group]));
+        let jobs = BTreeMap::from([
+            (
+                "a".to_string(),
+                observed_job("a", Some("0.2.0"), Some("stable")),
+            ),
+            (
+                "b".to_string(),
+                observed_job("b", Some("0.2.1"), Some("stable")),
+            ),
+            (
+                "c".to_string(),
+                record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap()),
+            ),
+            (
+                "e".to_string(),
+                observed_job("e", Some("0.2.2"), Some("stable")),
+            ),
+        ]);
+        let board = version_board(page, &jobs).unwrap();
+        let groups = board["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 4, "three versions + one legacy row");
+        let ids: Vec<&str> = groups
+            .iter()
+            .map(|g| g["group_id"].as_str().unwrap())
+            .collect();
+        // BTreeMap order: the version-less (None) bucket sorts first.
+        assert_eq!(
+            ids,
+            [
+                "w1|triton|*",
+                "w1|triton|0.2.0",
+                "w1|triton|0.2.1",
+                "w1|triton|0.2.2"
+            ]
+        );
+        assert!(groups[0]["runtime"]["version"].is_null());
+        // Every row keeps the observed stamp even though the wire projection
+        // only knew the request-side stamp.
+        assert_eq!(
+            groups[1]["entries"][0]["job"]["runtime"]["version"],
+            "0.2.0"
+        );
+        assert_eq!(
+            groups[2]["entries"][0]["job"]["runtime"]["version"],
+            "0.2.1"
+        );
+        assert_eq!(
+            groups[3]["entries"][0]["job"]["runtime"]["version"],
+            "0.2.2"
+        );
+        assert_eq!(groups[1]["entries"][0]["rank"], 1);
+        assert_eq!(board["excluded"], 0);
+    }
+    #[test]
+    fn speedup_and_reference_median_survive_both_projection_paths() {
+        let mut entry = ranked("a", 4.0);
+        entry["job"]["reference_median_ms"] = json!(12.0);
+        entry["speedup"] = json!(3.0);
+        let mut group = ranking("w1", entry);
+        group["entries"] = json!([{
+            "job": {
+                "job_id": "a", "submitted_at": "2026-01-01T00:00:00Z",
+                "backend": "k3", "kind": "performance", "state": "done",
+                "op": "add", "shape": [64, 64], "dtype": "float32",
+                "worker_id": "w", "board_id": "A",
+                "source_sha256": "a".repeat(64),
+                "compilation_status": "passed", "evaluation_status": "passed",
+                "median_ms": 4.0, "reference_median_ms": 12.0,
+            },
+            "rank": 1,
+            "speedup": 3.0,
+        }]);
+        let page = board_page(json!([group]));
+        let jobs = BTreeMap::from([(
+            "a".to_string(),
+            observed_job("a", Some("0.2.0"), Some("stable")),
+        )]);
+        // The wire projection computes the median from samples_ms and the
+        // speedup from reference_samples_ms; the manager boards only carry the
+        // values through, never re-derive them from an average.
+        let runtime = runtime_board(page.clone(), &jobs).unwrap();
+        assert_eq!(runtime["groups"][0]["entries"][0]["speedup"], 3.0);
+        assert_eq!(
+            runtime["groups"][0]["entries"][0]["job"]["reference_median_ms"],
+            12.0
+        );
+        let backend = version_board(page, &jobs).unwrap();
+        assert_eq!(backend["groups"][0]["entries"][0]["speedup"], 3.0);
+        assert_eq!(
+            backend["groups"][0]["entries"][0]["job"]["reference_median_ms"],
+            12.0
+        );
+    }
+    #[test]
+    fn metric_board_ranks_only_formal_runs() {
+        let hardware = |ipc: f64| {
+            serde_json::from_value::<HardwareMetrics>(json!({
+                "platform": "spacemit-k3",
+                "perf_version": null,
+                "kernel": null,
+                "scope": {"mode":"process","cluster":"X100","duration_ms":1.0,"samples":3,"cv_max":0.01},
+                "topology": {"cpus_total": 16, "clusters": []},
+                "counters": [],
+                "derived": {"ipc":ipc,"l1d_miss_rate":0.03,"stall_ratio":0.6,"branch_miss_rate":0.01,"core_busy":0.9},
+                "per_cluster": [],
+                "unstable": false,
+                "reason": null
+            }))
+            .unwrap()
+        };
+        let job = |id: &str, status: &str, ipc: f64| {
+            let mut job = observed_job(id, Some("0.2.0"), Some(status));
+            job.evaluation.as_mut().unwrap().hardware = Some(hardware(ipc));
+            job
+        };
+        let mut same_workload = ranking("w1", ranked("a", 2.0));
+        same_workload["entries"] = json!([ranked("a", 2.0), ranked("b", 3.0)]);
+        let page = board_page(json!([same_workload]));
+        let jobs = BTreeMap::from([
+            ("a".to_string(), job("a", "stable", 0.7)),
+            ("b".to_string(), job("b", "dev", 0.95)),
+        ]);
+        let board = metric_board(page, &LeaderboardQueryMetric::Ipc, &jobs).unwrap();
+        let entries = board["groups"][0]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "dev must never be ranked: {board}");
         assert_eq!(entries[0]["job"]["job_id"], "a");
-        assert_eq!(entries[0]["rank"], 1);
-        assert_eq!(entries[1]["rank"], 2);
-        assert_eq!(entries[0]["job"]["runtime"]["id"], "triton");
-        assert_eq!(groups[1]["group_id"], "w2|unattributed|*");
-        assert!(groups[1]["runtime"]["version"].is_null());
-        assert_eq!(groups[1]["entries"][0]["job"]["job_id"], "d");
+        assert_eq!(board["excluded"], 1);
+        assert!(
+            board["policy"]
+                .as_str()
+                .unwrap()
+                .contains("stable-and-legacy-only")
+        );
     }
 }
