@@ -733,7 +733,7 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/cluster/leases/{id}/renew", cluster_renew)
         .route(
             "/ui",
-            get(|| async { Html(rvbench_protocol::CONSOLE_HTML) }),
+            get(|| async { Html(rvbench_worker_webui::CONSOLE_HTML) }),
         )
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(

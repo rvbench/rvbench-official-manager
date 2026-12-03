@@ -21,7 +21,13 @@ fs2 = "0.4"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-rvbench-protocol = { git = "https://github.com/rvbench/rvbench-core-rust.git", rev = "5a8d93872938c1b89ad50cb8e431c5918c27062b" }
+# wire 1.4.0（W71 Track C / C4）。worker-core 三拆后，原 rvbench-protocol crate
+# 以 rvbench-worker-contract 之名继续发布（同一 crate 血缘：wire 类型 / 校验 / Store /
+# console 投影）；旧仓 URL rvbench-core-rust 已被 GitHub 301 到 rvbench-worker-core。
+# 依赖键保持 rvbench-protocol，源码里的 `rvbench_protocol::` 路径因此不用重命名。
+rvbench-protocol = { package = "rvbench-worker-contract", git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "4ae4f499e634b48a53dcf49b885152c7a149875d" }
+# /ui 的内嵌控制台在三拆后归 worker-webui（contract 不再携带 UI 资源）。
+rvbench-worker-webui = { git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "4ae4f499e634b48a53dcf49b885152c7a149875d" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 sha2 = "0.10"

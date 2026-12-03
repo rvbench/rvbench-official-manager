@@ -1544,7 +1544,8 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rusqlite",
- "rvbench-protocol",
+ "rvbench-worker-contract",
+ "rvbench-worker-webui",
  "serde",
  "serde_json",
  "sha2",
@@ -1553,9 +1554,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "rvbench-protocol"
+name = "rvbench-worker-contract"
 version = "0.1.0"
-source = "git+https://github.com/rvbench/rvbench-core-rust.git?rev=5a8d93872938c1b89ad50cb8e431c5918c27062b#5a8d93872938c1b89ad50cb8e431c5918c27062b"
+source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=4ae4f499e634b48a53dcf49b885152c7a149875d#4ae4f499e634b48a53dcf49b885152c7a149875d"
 dependencies = [
  "anyhow",
  "axum",
@@ -1569,6 +1570,14 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "rvbench-worker-webui"
+version = "0.1.0"
+source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=4ae4f499e634b48a53dcf49b885152c7a149875d#4ae4f499e634b48a53dcf49b885152c7a149875d"
+dependencies = [
+ "axum",
 ]
 
 [[package]]
