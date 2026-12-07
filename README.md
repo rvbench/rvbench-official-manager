@@ -74,10 +74,11 @@ bucket.
 | status | stable plus legacy records (missing field -> unknown) are ranked; dev / not-ready / qemu (forced dev) are excluded and counted in excluded |
 | toolchain.status | displayed only in /runtimes (status/statuses) and /console/capabilities (cell status); never used for admission |
 
-When a worker declares the same runtime id twice or multiple default=true entries: versions,
-capabilities and statuses are unioned, slots counted once per worker, and ambiguity is written to
-/runtimes declaration_issues (duplicate-runtime-id / multiple-defaults, with worker, versions and a
-reason) instead of silently taking the first declaration.
+When a worker declares the same runtime id twice: versions, capabilities and statuses are
+unioned, slots counted once per worker, and ambiguity is written to /runtimes
+declaration_issues (duplicate-runtime-id, with worker, versions and a reason) instead of silently
+taking the first declaration. Contract 1.5.0 removed RuntimeDecl.default, so there is no defaults
+field and no multiple-defaults diagnostic any more.
 
 ## Layout
 

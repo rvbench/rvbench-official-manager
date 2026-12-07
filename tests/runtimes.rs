@@ -158,8 +158,7 @@ async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
     let c = reqwest::Client::new();
     let mut request: rvbench_protocol::JobRequest =
         serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
-    // Explicit runtime id keeps the expectation independent of the protocol
-    // rev's default-runtime constant (old id while pinned, triton after W71).
+    // 契约 1.5.0：runtime 必填；显式点名 triton，戳记的 id 就来自请求。
     request.runtime = Some("triton".into());
     let job = m.submit(request, None).await.unwrap();
     let page: Value = c
@@ -199,10 +198,10 @@ async fn results_carry_the_runtime_stamp_and_reject_unknown_grouping() {
 }
 #[tokio::test]
 async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
-    // One registration repeats the same runtime id with two versions, both
-    // marked default. The manager must keep serving the union (no crash, no
-    // silent first-wins) and expose the ambiguity with a machine-readable
-    // reason (FINAL §2.2 / R08 duplicate handling).
+    // One registration repeats the same runtime id with two versions. The manager must keep
+    // serving the union (no crash, no silent first-wins) and expose the ambiguity with a
+    // machine-readable reason (FINAL §2.2 / R08 duplicate handling). 契约 1.5.0 删除了
+    // RuntimeDecl.default，所以没有 defaults 字段，也没有 multiple-defaults 诊断。
     let (_temp, base, _m) = start().await;
     let c = reqwest::Client::new();
     let mut body = worker(
@@ -219,8 +218,7 @@ async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
             "ops": ["add"],
             "dtypes": ["float32"],
             "entry": {"abi": "python", "symbol": "candidate"},
-            "toolchain": {"status": "stable"},
-            "default": true
+            "toolchain": {"status": "stable"}
         },
         {
             "id": "triton",
@@ -230,8 +228,7 @@ async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
             "ops": ["abs"],
             "dtypes": ["float16"],
             "entry": {"abi": "python", "symbol": "candidate"},
-            "toolchain": {"status": "dev"},
-            "default": true
+            "toolchain": {"status": "dev"}
         },
     ]);
     let response = c
@@ -263,10 +260,13 @@ async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
         item["status"], "dev",
         "aggregate status only degrades, never upgrades"
     );
-    assert_eq!(item["defaults"], json!(["0.3.1", "0.3.7"]));
+    assert!(
+        item.get("defaults").is_none(),
+        "catalog rows carry no defaults after 1.5.0: {item}"
+    );
     assert_eq!(item["slots"], 2, "duplicate declarations count slots once");
     let issues = item["declaration_issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 2);
+    assert_eq!(issues.len(), 1, "only duplicate-runtime-id remains: {issues:?}");
     let duplicate = issues
         .iter()
         .find(|issue| issue["kind"] == "duplicate-runtime-id")
@@ -278,11 +278,12 @@ async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
         duplicate["reason"].as_str().unwrap().contains("不静默"),
         "the reason must explain the fixed dedupe rule: {duplicate}"
     );
-    let defaults = issues
-        .iter()
-        .find(|issue| issue["kind"] == "multiple-defaults")
-        .unwrap();
-    assert_eq!(defaults["default_versions"], json!(["0.3.1", "0.3.7"]));
+    assert!(
+        issues
+            .iter()
+            .all(|issue| issue["kind"] != "multiple-defaults"),
+        "multiple-defaults is gone with RuntimeDecl.default: {issues:?}"
+    );
     // The single-runtime endpoint carries the same observable issues.
     let one: Value = c
         .get(format!("{base}/runtimes/triton"))

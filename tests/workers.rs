@@ -77,13 +77,21 @@ async fn login(c: &reqwest::Client, base: &str, user: &str) -> String {
 fn bearer(t: &str) -> reqwest::header::HeaderValue {
     format!("Bearer {t}").parse().unwrap()
 }
+/// 契约 1.5.0：可调度的 worker 必须声明 `runtimes[]`（没有隐式默认 runtime）；
+/// 这里声明与 `EXAMPLE_JOB`（backend k3 / runtime triton / op add / float32）匹配的一份。
 fn registration(worker_id: &str) -> Value {
     json!({
         "worker_id": worker_id, "board_id": "board", "instance_id": id(),
         "backend": "k3", "kinds": ["correctness"], "delivery": "pull",
         "url": "http://127.0.0.1:18801", "capacity": 1, "direct_active": 0,
         "ready": true, "environment": {"ops": ["add"], "dtypes": ["float32"]},
-        "protocol_version": "1.0.0"
+        "protocol_version": "1.0.0",
+        "runtimes": [{
+            "id": "triton", "version": "0.3.0",
+            "source_kinds": ["python", "triton"],
+            "entry": {"symbol": "candidate", "abi": "python"},
+            "ops": ["add"], "dtypes": ["float32"], "ready": true
+        }]
     })
 }
 

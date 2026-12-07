@@ -62,9 +62,10 @@ hardware 块若不合 schema，只把该块置空并写警告——终态事件�
 | status | stable 与旧数据（缺字段 -> unknown）进正式榜；dev / not-ready / qemu（强制 dev）被排除并计入 excluded |
 | toolchain.status | 只在 /runtimes（status/statuses）与 /console/capabilities（cell status）展示，不参与准入 |
 
-同一 worker 重复声明同一 runtime id / 多个 default=true 时：版本、能力、状态取并集，slots 每个
-worker 只计一次；歧义写进 /runtimes 条目的 declaration_issues（duplicate-runtime-id /
-multiple-defaults，带 worker、版本与 reason），不静默取第一个声明。
+同一 worker 重复声明同一 runtime id 时：版本、能力、状态取并集，slots 每个 worker 只计一次；
+歧义写进 /runtimes 条目的 declaration_issues（duplicate-runtime-id，带 worker、版本与 reason），
+不静默取第一个声明。契约 1.5.0 删除 RuntimeDecl.default 后不再有 defaults 字段与
+multiple-defaults 诊断。
 
 ## 目录
 

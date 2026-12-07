@@ -147,7 +147,7 @@ fn tool_defs() -> Vec<Value> {
                     "runtime": runtime_schema(),
                     "source_kind": {"type": "string", "enum": ["c", "python", "triton", "mlir"]}
                 },
-                "required": ["backend", "op"]
+                "required": ["backend", "op", "runtime"]
             }
         }),
         json!({
@@ -577,13 +577,11 @@ async fn preflight(m: &Arc<Manager>, args: &Value) -> ToolResult {
         let online = now - last_seen <= 30.0;
         let eligible = online && !drained && info.ready;
         let supports = worker_supports_request(&info, &request);
-        // 只有声明了 runtimes[] 的 worker 才有结构化拒绝原因。
-        let reason = match &info.runtimes {
-            Some(runtimes) if !runtimes.is_empty() => admit(&info, &request)
-                .err()
-                .map(|r| serde_json::to_value(r).unwrap_or(json!("UNKNOWN"))),
-            _ => None,
-        };
+        // 契约 1.5.0：没有 runtimes[] 声明的 worker 也给出结构化拒绝原因
+        // （RUNTIME_NOT_INSTALLED），不再静默返回 null。
+        let reason = admit(&info, &request)
+            .err()
+            .map(|r| serde_json::to_value(r).unwrap_or(json!("UNKNOWN")));
         candidates.push(json!({
             "worker_id": worker_id,
             "backend": info.backend.as_str(),
@@ -607,16 +605,18 @@ async fn preflight(m: &Arc<Manager>, args: &Value) -> ToolResult {
             "kind": request.kind.as_str(),
             "op": request.op,
             "dtype": request.dtype,
+            "runtime": request.runtime,
         },
         "candidates": candidates,
     }))
 }
 
 /// preflight 只关心准入维度（backend / kind / op / dtype / runtime / source_kind），
-/// 其余字段用占位值填满合同。
+/// 其余字段用占位值填满合同。契约 1.5.0：runtime 是必填维度（没有默认 runtime 可回退）。
 fn build_request(args: &Value) -> Result<JobRequest, (i64, String)> {
     let backend = need(args, "backend")?;
     let op = need(args, "op")?;
+    let runtime = need(args, "runtime")?;
     let shape: Vec<i64> = args
         .get("shape")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -631,8 +631,9 @@ fn build_request(args: &Value) -> Result<JobRequest, (i64, String)> {
         "warmup": 0,
         "repetitions": 1,
         "timeout_secs": 60,
+        "runtime": runtime,
     });
-    for key in ["runtime", "source_kind", "entry"] {
+    for key in ["source_kind", "entry"] {
         if let Some(v) = args.get(key) {
             value[key] = v.clone();
         }

@@ -25,9 +25,9 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 # 以 rvbench-worker-contract 之名继续发布（同一 crate 血缘：wire 类型 / 校验 / Store /
 # console 投影）；旧仓 URL rvbench-core-rust 已被 GitHub 301 到 rvbench-worker-core。
 # 依赖键保持 rvbench-protocol，源码里的 `rvbench_protocol::` 路径因此不用重命名。
-rvbench-protocol = { package = "rvbench-worker-contract", git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "4ae4f499e634b48a53dcf49b885152c7a149875d" }
+rvbench-protocol = { package = "rvbench-worker-contract", git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "35e6278c2bb9efe85a737b6c1479b8fe01464254" }
 # /ui 的内嵌控制台在三拆后归 worker-webui（contract 不再携带 UI 资源）。
-rvbench-worker-webui = { git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "4ae4f499e634b48a53dcf49b885152c7a149875d" }
+rvbench-worker-webui = { git = "https://github.com/rvbench/rvbench-worker-core.git", rev = "35e6278c2bb9efe85a737b6c1479b8fe01464254" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 sha2 = "0.10"

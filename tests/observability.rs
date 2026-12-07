@@ -19,8 +19,7 @@ async fn metric_outage_does_not_block_jobs_and_invalid_queries_are_rejected() {
     let app = tokio::spawn(axum::serve(listener, rvbench_manager::router(m.clone())).into_future());
     let c = reqwest::Client::new();
     let mut request: JobRequest = serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
-    // Explicit runtime id: the fallback for a runtime-less request is a protocol
-    // constant (old id while pinned, llvm/triton after the W71 rev bump).
+    // 契约 1.5.0：runtime 必填（没有协议常量兜底）。
     request.runtime = Some("triton".into());
     let j = m.submit(request, None).await.unwrap();
     let response = c

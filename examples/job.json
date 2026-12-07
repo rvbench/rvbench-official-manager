@@ -1,5 +1,6 @@
 {
   "backend": "k3",
+  "runtime": "triton",
   "kind": "correctness",
   "op": "add",
   "shape": [

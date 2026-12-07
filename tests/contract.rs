@@ -4,8 +4,10 @@ use serde_json::{Value, json};
 fn request() -> JobRequest {
     serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap()
 }
+/// 契约 1.5.0：可调度的 worker 必须声明 `runtimes[]`（没有隐式默认 runtime）；
+/// 这里声明与 `EXAMPLE_JOB`（backend k3 / runtime triton / op add / float32）匹配的一份。
 fn registration() -> WorkerRegistration {
-    serde_json::from_value(json!({"worker_id":"test","board_id":"board","instance_id":id(),"backend":"k3","kinds":["func","correctness"],"delivery":"pull","url":"http://127.0.0.1:18801","capacity":1,"direct_active":0,"ready":true,"environment":{"ops":["add","abs"],"dtypes":["float32"]},"protocol_version":"1.0.0"})).unwrap()
+    serde_json::from_value(json!({"worker_id":"test","board_id":"board","instance_id":id(),"backend":"k3","kinds":["func","correctness"],"delivery":"pull","url":"http://127.0.0.1:18801","capacity":1,"direct_active":0,"ready":true,"environment":{"ops":["add","abs"],"dtypes":["float32"]},"protocol_version":"1.0.0","runtimes":[{"id":"triton","version":"0.3.0","source_kinds":["python","triton"],"entry":{"symbol":"candidate","abi":"python"},"ops":["add","abs"],"dtypes":["float32"],"ready":true}]})).unwrap()
 }
 /// One runtime declaration on the target runtime-id axis (PLAN §9.2 C4).
 fn runtime(id: &str, ready: bool, dtypes: &[&str], source_kinds: &[&str]) -> Value {
@@ -67,10 +69,7 @@ async fn claims_match_runtime_capabilities_on_either_hardware() {
         m.register(t.clone()).await.unwrap();
         let mut r = request();
         r.backend = backend;
-        // Name the runtime id explicitly: the pinned protocol still derives the
-        // pre-C1 default for a runtime-less request, while the target wire
-        // derives llvm/triton. The claim assertion is about declared
-        // capabilities, so it must not depend on that protocol constant.
+        // 契约 1.5.0：runtime 必填（没有协议常量可补默认），所以必须显式点名。
         r.runtime = Some("triton".into());
         r.dtype = JobRequestDtype::Float16;
         let triton_job = m.submit(r.clone(), None).await.unwrap();
@@ -244,6 +243,19 @@ async fn unauthenticated_http_validates_contract_and_role_matching() {
         .unwrap();
     assert_eq!(response.status(), 202);
     validate("JobRecord", &response.json::<Value>().await.unwrap()).unwrap();
+    // 契约 1.5.0：runtime 必填——省缺 runtime 的请求由 schema 拒绝（400），不再有默认 runtime。
+    let mut without_runtime = request.clone();
+    without_runtime.as_object_mut().unwrap().remove("runtime");
+    assert_eq!(
+        client
+            .post(format!("{base}/jobs"))
+            .json(&without_runtime)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
     let duplicate = format!(
         "{{\"backend\":\"k3\",{}",
         serde_json::to_string(&request)

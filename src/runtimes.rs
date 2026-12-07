@@ -1,8 +1,10 @@
 //! Runtime directory (`GET /runtimes`, `GET /runtimes/{id}`).
 //!
 //! The catalog is a pure aggregate of what workers declared in `runtimes[]`.
-//! Workers without that field keep their legacy implicit runtime and are
-//! deliberately absent: the directory only lists stacks someone declared.
+//! Workers without that field are deliberately absent: the directory only lists
+//! stacks someone declared. Contract 1.5.0 also stops scheduling them — a worker
+//! that does not declare `runtimes[]` must be upgraded, there is no implicit
+//! default runtime any more.
 use super::*;
 
 /// A runtime that could not be attributed to any declaration ends up here in
@@ -129,8 +131,9 @@ pub(crate) fn stamp(job: &JobRecord) -> Stamp {
         return observed;
     }
     // Fallback: the request tells us the id but not an observed version.
-    let reference = runtime_ref(&job.request);
-    let (id, _) = split_runtime_ref(&reference);
+    // 契约 1.5.0：runtime 必填，只有 1.4.0 时期落盘的旧记录才没有它 → unattributed。
+    let reference = runtime_ref(&job.request).unwrap_or_default();
+    let (id, _) = split_runtime_ref(reference);
     Stamp {
         id: if id.is_empty() {
             UNATTRIBUTED.into()
@@ -171,8 +174,6 @@ struct Aggregate {
     versions: BTreeSet<String>,
     /// `toolchain.status` values declared for this runtime id (normalized).
     statuses: BTreeSet<String>,
-    /// Versions declared with `default: true` (per-worker default installation).
-    defaults: BTreeSet<String>,
     source_kinds: BTreeSet<String>,
     ops: BTreeSet<String>,
     dtypes: BTreeSet<String>,
@@ -190,8 +191,9 @@ struct Aggregate {
 /// reported to the manager and must never crash it. The fixed dedupe rule is
 /// the same as the catalog merge: versions/capabilities are unioned, `ready` is
 /// OR, slots count once per worker. Whatever remains ambiguous (several
-/// versions, several `default=true`) is recorded here instead of silently
-/// picking the first declaration.
+/// versions) is recorded here instead of silently picking the first declaration.
+///
+/// 契约 1.5.0：`RuntimeDecl.default` 已删除，所以不再有 `multiple-defaults` 诊断。
 fn declaration_issues(
     worker: &WorkerRegistration,
     runtimes: &[RuntimeDecl],
@@ -206,22 +208,12 @@ fn declaration_issues(
             continue;
         }
         let versions: BTreeSet<&str> = declarations.iter().map(|d| d.version.as_str()).collect();
-        let default_versions: BTreeSet<&str> = declarations
-            .iter()
-            .filter(|d| d.default == Some(true))
-            .map(|d| d.version.as_str())
-            .collect();
-        let defaults = declarations
-            .iter()
-            .filter(|d| d.default == Some(true))
-            .count();
-        let mut entries = vec![json!({
+        let entries = vec![json!({
             "worker_id": worker.worker_id,
             "runtime_id": id,
             "kind": "duplicate-runtime-id",
             "count": declarations.len(),
             "versions": versions,
-            "default_versions": default_versions,
             "reason": if versions.len() > 1 {
                 format!(
                     "同一 worker 对 runtime id `{id}` 声明了 {} 个版本；目录按并集合并、槽位只计一次，版本歧义不静默选择",
@@ -231,17 +223,6 @@ fn declaration_issues(
                 format!("同一 worker 对 runtime id `{id}` 重复声明同一版本；目录幂等合并、槽位只计一次")
             },
         })];
-        if defaults > 1 {
-            entries.push(json!({
-                "worker_id": worker.worker_id,
-                "runtime_id": id,
-                "kind": "multiple-defaults",
-                "count": defaults,
-                "versions": versions,
-                "default_versions": default_versions,
-                "reason": format!("同一 runtime id 有 {defaults} 个 default=true 声明；不静默取第一个，全部 default 版本作为候选记录"),
-            }));
-        }
         issues.insert(id.to_string(), entries);
     }
     issues
@@ -284,7 +265,7 @@ pub(crate) fn declarations(worker: &WorkerRegistration) -> Vec<RuntimeDecl> {
 /// sets union, slots add up, `ready` is true when at least one worker says so.
 ///
 /// Dedupe rule for one worker repeating a runtime id is fixed and idempotent:
-/// set-union of versions/statuses/defaults/capabilities, `ready` OR, slots once
+/// set-union of versions/statuses/capabilities, `ready` OR, slots once
 /// per (worker, id). Ambiguity is not resolved by "first declaration wins"; it
 /// is recorded in the row's `declaration_issues` with a machine-readable kind.
 pub(crate) fn catalog<'a>(workers: impl Iterator<Item = &'a WorkerRegistration>) -> Vec<Value> {
@@ -302,9 +283,6 @@ pub(crate) fn catalog<'a>(workers: impl Iterator<Item = &'a WorkerRegistration>)
             entry.versions.insert(decl.version.clone());
             if let Some(status) = declaration_status(decl) {
                 entry.statuses.insert(status.as_str().to_string());
-            }
-            if decl.default == Some(true) {
-                entry.defaults.insert(decl.version.clone());
             }
             entry.source_kinds.extend(
                 decl.source_kinds
@@ -354,7 +332,6 @@ pub(crate) fn catalog<'a>(workers: impl Iterator<Item = &'a WorkerRegistration>)
                 "versions": entry.versions,
                 "status": worst_status(entry.statuses.iter()),
                 "statuses": entry.statuses,
-                "defaults": entry.defaults,
                 "source_kinds": entry.source_kinds,
                 "ops": entry.ops,
                 "dtypes": entry.dtypes,
@@ -483,7 +460,11 @@ mod tests {
         }))
         .unwrap();
         let items = catalog([&a, &b, &legacy].into_iter());
-        assert_eq!(items.len(), 1, "legacy workers never invent a catalog row");
+        assert_eq!(
+            items.len(),
+            1,
+            "a worker without runtimes[] never invents a catalog row (1.5.0: it is also never scheduled)"
+        );
         let item = &items[0];
         assert_eq!(item["id"], "triton");
         assert_eq!(item["versions"], json!(["0.3.1"]));
@@ -630,16 +611,15 @@ mod tests {
     }
 
     #[test]
-    fn catalog_reports_statuses_defaults_and_duplicate_declarations() {
-        // One registration repeats the same runtime id with two versions, both
-        // marked default: the catalog union is idempotent for slots, and the
-        // ambiguity is recorded instead of silently keeping the first one.
+    fn catalog_reports_statuses_and_duplicate_declarations() {
+        // One registration repeats the same runtime id with two versions: the catalog
+        // union is idempotent for slots, and the ambiguity is recorded instead of
+        // silently keeping the first one. 契约 1.5.0 起没有 default 标记，
+        // 所以也不再有 multiple-defaults 诊断。
         let mut a = runtime("triton", "0.3.1");
         a["toolchain"] = json!({"status": "stable", "protocol": "rvbench-runtime/0.1.0-alpha"});
-        a["default"] = json!(true);
         let mut b = runtime("triton", "0.3.7");
         b["toolchain"] = json!({"status": "dev"});
-        b["default"] = json!(true);
         let worker = registration(
             "dup",
             json!([a, b]),
@@ -654,27 +634,24 @@ mod tests {
             item["status"], "dev",
             "aggregate status only degrades (stable -> dev)"
         );
-        assert_eq!(item["defaults"], json!(["0.3.1", "0.3.7"]));
+        assert!(
+            item.get("defaults").is_none(),
+            "catalog rows carry no defaults after 1.5.0: {item}"
+        );
         assert_eq!(item["slots"], 2, "duplicate declarations count slots once");
         let issues = item["declaration_issues"].as_array().unwrap();
-        assert_eq!(
-            issues.len(),
-            2,
-            "duplicate id + multiple defaults: {issues:?}"
-        );
+        assert_eq!(issues.len(), 1, "only duplicate id remains: {issues:?}");
         assert_eq!(issues[0]["kind"], "duplicate-runtime-id");
         assert_eq!(issues[0]["worker_id"], "dup");
         assert_eq!(issues[0]["runtime_id"], "triton");
         assert_eq!(issues[0]["count"], 2);
         assert!(!issues[0]["reason"].as_str().unwrap().is_empty());
-        assert_eq!(issues[1]["kind"], "multiple-defaults");
-        assert_eq!(issues[1]["default_versions"], json!(["0.3.1", "0.3.7"]));
+        assert!(issues[0].get("default_versions").is_none());
         // A well-formed registration reports no ambiguity and null status.
         let clean_worker = registration("clean", json!([runtime("llvm", "1.0.0")]), json!([]));
         let clean = catalog([&clean_worker].into_iter());
         assert_eq!(clean[0]["status"], Value::Null);
         assert_eq!(clean[0]["statuses"], json!([]));
-        assert_eq!(clean[0]["defaults"], json!([]));
         assert_eq!(clean[0]["declaration_issues"], json!([]));
     }
 

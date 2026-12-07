@@ -496,16 +496,13 @@ impl Manager {
             .await
     }
 }
-/// Scheduling decision stays `worker_supports_request` (it keeps the legacy
-/// fallback for pre-runtime workers); a declared stack that `admit` rejects only
-/// adds a debug line so an empty queue is explainable.
+/// Scheduling decision is `worker_supports_request`. Contract 1.5.0 removed its legacy
+/// fallback: a worker that does not declare `runtimes[]` is never scheduled (it must be
+/// upgraded), and a request must name its runtime. A rejection only adds a debug line so
+/// an empty queue is explainable.
 fn supports(worker: &WorkerRegistration, request: &JobRequest) -> bool {
     let accepted = worker_supports_request(worker, request);
     if !accepted
-        && worker
-            .runtimes
-            .as_ref()
-            .is_some_and(|runtimes| !runtimes.is_empty())
         && let Err(reason) = admit(worker, request)
     {
         reject_log(worker, request, reason);
@@ -1037,6 +1034,8 @@ pub(crate) async fn cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 契约 1.5.0：可调度的 worker 必须声明 `runtimes[]`（没有隐式默认 runtime）。
+    /// 这里声明与 `EXAMPLE_JOB`（backend k3 / runtime triton / op add / float32）匹配的一份。
     fn registration(
         worker_id: &str,
         instance: String,
@@ -1055,7 +1054,16 @@ mod tests {
             "direct_active": 0,
             "ready": true,
             "environment": {"ops": ["add"], "dtypes": ["float32"]},
-            "protocol_version": "1.0.0"
+            "protocol_version": "1.0.0",
+            "runtimes": [{
+                "id": "triton",
+                "version": "0.3.0",
+                "source_kinds": ["python", "triton"],
+                "entry": {"symbol": "candidate", "abi": "python"},
+                "ops": ["add"],
+                "dtypes": ["float32"],
+                "ready": true
+            }]
         }))
         .unwrap()
     }

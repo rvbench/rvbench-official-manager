@@ -248,7 +248,7 @@
       "get": {
         "operationId": "listRuntimes",
         "summary": "Runtime 目录：聚合所有已注册 worker 的 runtimes[]",
-        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。status/statuses 来自 runtimes[].toolchain.status（INTERFACES §5，仅展示；组聚合取最差，stable -> dev -> not-ready 只降不升），defaults 列出 default=true 的版本。同一 worker 重复声明同一 runtime id 时按固定规则幂等合并（版本/能力取并集，slots 只计一次），歧义写入 declaration_issues（duplicate-runtime-id / multiple-defaults，含 worker_id、版本与 reason），绝不静默取第一个声明。声明来源是 wire runtimes[]，或其 environment.runtimes 镜像（worker engine 为旧 manager 双写的那份）；两者都没有的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
+        "description": "按 runtime id 合并：versions 去重升序，source_kinds/ops/dtypes/kinds 取并集，slots 为 SlotDecl.capacity 之和，ready 为「至少一个 worker 声明 ready」，workers 为声明该栈的 worker_id。status/statuses 来自 runtimes[].toolchain.status（INTERFACES §5，仅展示；组聚合取最差，stable -> dev -> not-ready 只降不升）。同一 worker 重复声明同一 runtime id 时按固定规则幂等合并（版本/能力取并集，slots 只计一次），歧义写入 declaration_issues（duplicate-runtime-id，含 worker_id、版本与 reason），绝不静默取第一个声明。契约 1.5.0 起 wire 删除 RuntimeDecl.default，因此不再有 defaults 字段与 multiple-defaults 诊断。声明来源是 wire runtimes[]，或其 environment.runtimes 镜像（worker engine 为旧 manager 双写的那份）；两者都没有的老 worker 不出现在目录里，也不会被推断出隐式 runtime。可见性与 /cluster/workers 一致（匿名可读）。",
         "security": [],
         "responses": {
           "200": {
@@ -4024,14 +4024,6 @@
             },
             "description": "声明中出现过的 toolchain.status，去重升序。"
           },
-          "defaults": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
-            },
-            "description": "被声明为 default=true 的版本，去重升序；多个版本说明存在歧义（见 declaration_issues）。"
-          },
           "declaration_issues": {
             "type": "array",
             "description": "同一 worker 对同一 runtime id 的歧义声明记录；为空表示无歧义。",
@@ -4050,7 +4042,6 @@
           "kind",
           "count",
           "versions",
-          "default_versions",
           "reason"
         ],
         "properties": {
@@ -4063,10 +4054,9 @@
           "kind": {
             "type": "string",
             "enum": [
-              "duplicate-runtime-id",
-              "multiple-defaults"
+              "duplicate-runtime-id"
             ],
-            "description": "duplicate-runtime-id = 同一 worker 对同一 id 重复声明（含同版本重复）；multiple-defaults = 同一 id 有多个 default=true。"
+            "description": "duplicate-runtime-id = 同一 worker 对同一 id 重复声明（含同版本重复）。契约 1.5.0 删除 RuntimeDecl.default 后不再有 multiple-defaults。"
           },
           "count": {
             "type": "integer",
@@ -4078,13 +4068,6 @@
               "type": "string"
             },
             "description": "该 id 被声明的全部版本，去重升序。"
-          },
-          "default_versions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "其中 default=true 的版本。"
           },
           "reason": {
             "type": "string",
