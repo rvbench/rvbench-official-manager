@@ -502,9 +502,7 @@ impl Manager {
 /// an empty queue is explainable.
 fn supports(worker: &WorkerRegistration, request: &JobRequest) -> bool {
     let accepted = worker_supports_request(worker, request);
-    if !accepted
-        && let Err(reason) = admit(worker, request)
-    {
+    if !accepted && let Err(reason) = admit(worker, request) {
         reject_log(worker, request, reason);
     }
     accepted

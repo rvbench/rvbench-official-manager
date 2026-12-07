@@ -266,7 +266,11 @@ async fn duplicate_declarations_are_observable_with_a_fixed_dedupe_rule() {
     );
     assert_eq!(item["slots"], 2, "duplicate declarations count slots once");
     let issues = item["declaration_issues"].as_array().unwrap();
-    assert_eq!(issues.len(), 1, "only duplicate-runtime-id remains: {issues:?}");
+    assert_eq!(
+        issues.len(),
+        1,
+        "only duplicate-runtime-id remains: {issues:?}"
+    );
     let duplicate = issues
         .iter()
         .find(|issue| issue["kind"] == "duplicate-runtime-id")
