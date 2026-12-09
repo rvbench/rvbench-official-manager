@@ -68,7 +68,7 @@ fn stamp_value(stamp: Option<&runtimes::Stamp>) -> Value {
 /// as a separate query part instead of forking the wire type.
 #[derive(Deserialize, Default)]
 pub struct GroupBy {
-    group_by: Option<String>,
+    pub group_by: Option<String>,
 }
 pub async fn leaderboard(
     State(m): State<Arc<Manager>>,
@@ -125,6 +125,63 @@ fn metric_value(job: &JobRecord, metric: &LeaderboardQueryMetric) -> Option<f64>
         LeaderboardQueryMetric::Latency => None,
     }
 }
+
+/// 按硬件指标排榜时必须锁死的测量口径。
+///
+/// 硬件指标只在**同一口径**内可比。实测依据：K3 上全进程计数与 ROI 门控的
+/// A100 IPC 相差 6–7 倍（0.707 vs 0.105），X100 stall_ratio 相差 5 倍以上；
+/// 权限不同能读到的计数器集合也不同。把它们混进一个桶，排出来的名次是假的。
+///
+/// `None` 的字段同样进 key：口径缺失的作业自成一桶，不会和"采到了"的数据同榜。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HwContext {
+    cluster: Option<String>,
+    hw_spec: Option<String>,
+    hw_privilege: Option<String>,
+    hw_roi_gated: Option<bool>,
+}
+
+/// 从权威记录读口径。`hw_spec` / `hw_privilege` / `hw_roi_gated` 走 details 侧信道
+/// （wire 1.5.0 的 `HardwareMetrics` 带不了这三项）。
+fn hw_context(job: &JobRecord) -> HwContext {
+    let details = job
+        .evaluation
+        .as_ref()
+        .map(|phase| &phase.details.additional_properties);
+    let hardware = job
+        .evaluation
+        .as_ref()
+        .and_then(|phase| phase.hardware.as_ref());
+    let text = |key: &str| -> Option<String> {
+        details
+            .and_then(|d| d.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    HwContext {
+        cluster: hardware.and_then(|hw| hw.scope.cluster.clone()),
+        hw_spec: text("hw_spec"),
+        hw_privilege: text("hw_privilege"),
+        hw_roi_gated: details
+            .and_then(|d| d.get("hw_roi_gated"))
+            .and_then(Value::as_bool),
+    }
+}
+
+/// 三态稳定性：`stable` / `warning` / `unstable`。
+///
+/// `unstable` 不入榜；`warning` 入榜但带标记（调用方要能看见这条数据有波动）。
+fn hw_stability(job: &JobRecord) -> Option<&'static str> {
+    let hardware = job.evaluation.as_ref()?.hardware.as_ref()?;
+    if hardware.unstable {
+        return Some("unstable");
+    }
+    Some(match hardware.scope.cv_max {
+        Some(cv) if cv > 0.10 => "unstable",
+        Some(cv) if cv >= 0.05 => "warning",
+        _ => "stable",
+    })
+}
 /// Records for the ids on this page, so a metric never has to be re-derived
 /// from a projection.
 async fn records_for(
@@ -151,6 +208,8 @@ fn version_group_id(workload: &str, id: &str, version: Option<&str>) -> String {
 struct RuntimeBucket {
     stamp: runtimes::Stamp,
     entries: Vec<(f64, Value)>,
+    /// 硬件口径（仅 metric board 用；延迟榜不锁口径）。
+    context: Option<HwContext>,
 }
 /// Emit one split bucket. `rewrite_group` is false when the wire group was not
 /// actually subdivided, so untouched legacy boards keep their historical
@@ -186,6 +245,16 @@ fn rank_and_emit(
         ));
     }
     group["runtime"] = stamp_value(Some(&bucket.stamp));
+    if let Some(context) = &bucket.context {
+        // 口径原样带出：读榜的人要能看见这一桶是"哪一套测量条件下的排名"，
+        // 而不是一个混了全进程计数与 ROI 门控的假名次。
+        group["hw_context"] = json!({
+            "cluster": context.cluster,
+            "hw_spec": context.hw_spec,
+            "hw_privilege": context.hw_privilege,
+            "hw_roi_gated": context.hw_roi_gated,
+        });
+    }
     group["entries"] = json!(
         bucket
             .entries
@@ -209,7 +278,9 @@ fn metric_board(
     for group in page.groups {
         let workload = group.group_id.clone();
         let template = serde_json::to_value(&group).map_err(ApiError::bad)?;
-        let mut buckets = BTreeMap::<(String, Option<String>), RuntimeBucket>::new();
+        // 桶键 = (runtime id, runtime version, 硬件口径)。口径进键，
+        // 所以全进程计数与 ROI 门控永远不会出现在同一张排名里。
+        let mut buckets = BTreeMap::<(String, Option<String>, HwContext), RuntimeBucket>::new();
         for entry in group.entries {
             let Some(job) = jobs.get(&entry.job.job_id) else {
                 excluded += 1;
@@ -219,27 +290,46 @@ fn metric_board(
                 excluded += 1;
                 continue;
             }
+            // `unstable` 不入榜；`warning` 入榜但带标记。
+            let stability = hw_stability(job).unwrap_or("stable");
+            if stability == "unstable" {
+                excluded += 1;
+                continue;
+            }
             let Some(value) = metric_value(job, metric) else {
                 excluded += 1;
                 continue;
             };
             let stamp = runtimes::stamp(job);
+            let context = hw_context(job);
             let mut row = serde_json::to_value(&entry).map_err(ApiError::bad)?;
             row["metric"] = json!({"id": metric.as_str(), "value": value});
             row["job"]["runtime"] = stamp_value(Some(&stamp));
+            row["stability"] = json!(stability);
+            if stability == "warning" {
+                row["stability_warning"] = json!(true);
+            }
             buckets
-                .entry((stamp.id.clone(), stamp.version.clone()))
+                .entry((stamp.id.clone(), stamp.version.clone(), context.clone()))
                 .or_insert_with(|| RuntimeBucket {
                     stamp,
                     entries: Vec::new(),
+                    context: Some(context),
                 })
                 .entries
                 .push((value, row));
         }
         let rewrite = buckets.len() > 1;
         for (_, bucket) in buckets {
+            // `rank_and_emit` 的参数是 ascending；IPC 越大越好，所以传 `!descending`。
+            // 传反了会让 policy 写 ipc-descending 而实际升序——"IPC 0.105 排第一"
+            // 这种假名次比不排还误导。
             groups.push(rank_and_emit(
-                &template, &workload, bucket, descending, rewrite,
+                &template,
+                &workload,
+                bucket,
+                !descending,
+                rewrite,
             ));
         }
     }
@@ -247,7 +337,7 @@ fn metric_board(
         "generated_at": page.generated_at,
         "excluded": excluded,
         "policy": format!(
-            "same-board-and-environment; verified-in-run; latest-per-runtime; exact-runtime-version; stable-and-legacy-only; {}-{}; unstable-and-unmeasured-excluded",
+            "same-board-and-environment; verified-in-run; latest-per-runtime; exact-runtime-version; stable-and-legacy-only; locked-hw-context(cluster,hw_spec,hw_privilege,hw_roi_gated); {}-{}; unstable-and-unmeasured-excluded",
             metric.as_str(),
             if descending { "descending" } else { "ascending" }
         ),
@@ -288,6 +378,8 @@ fn version_board(
                 .or_insert_with(|| RuntimeBucket {
                     stamp,
                     entries: Vec::new(),
+                    // 延迟榜不锁硬件口径：median 是 wall-clock，与计数器口径无关。
+                    context: None,
                 })
                 .entries
                 .push((median, row));
@@ -429,6 +521,7 @@ fn runtime_board(
                         RuntimeBucket {
                             stamp,
                             entries: Vec::new(),
+                            context: None,
                         },
                     )
                 })
@@ -1066,6 +1159,202 @@ mod tests {
                 .contains("stall_ratio-ascending")
         );
     }
+    /// 硬件指标榜必须按 `(cluster, hw_spec, hw_privilege, hw_roi_gated)` 分桶。
+    ///
+    /// 实测依据：K3 上全进程计数与 ROI 门控的 A100 IPC 相差 6–7 倍（0.707 vs 0.105）。
+    /// 混进一个桶，"IPC 0.105" 会被排到"0.707"后面，看起来像算法更差，
+    /// 实际只是口径不同。
+    #[test]
+    fn metric_board_never_mixes_measurement_contexts_in_one_ranking() {
+        let hardware = |ipc: f64, cluster: &str, cv_max: Option<f64>| {
+            serde_json::from_value::<HardwareMetrics>(json!({
+                "platform": "spacemit-k3",
+                "perf_version": "7.0.0",
+                "kernel": null,
+                "scope": {"mode":"process","cluster":cluster,"duration_ms":1.0,"samples":3,"cv_max":cv_max},
+                "topology": {"cpus_total": 16, "clusters": []},
+                "counters": [],
+                "derived": {"ipc":ipc,"l1d_miss_rate":0.03,"stall_ratio":0.6,"branch_miss_rate":0.01,"core_busy":0.9},
+                "per_cluster": [],
+                "unstable": false,
+                "reason": null
+            }))
+            .unwrap()
+        };
+        let job = |id: &str, hardware: HardwareMetrics, context: Value| {
+            let mut r =
+                record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap());
+            r.job_id = id.into();
+            r.state = JobState::Done;
+            let mut details = json!({"correct": true});
+            for (key, value) in context.as_object().unwrap() {
+                details[key] = value.clone();
+            }
+            r.evaluation = Some(PhaseResult {
+                status: PhaseStatus::Passed,
+                details: serde_json::from_value(details).unwrap(),
+                artifacts: Vec::new(),
+                hardware: Some(hardware),
+            });
+            r
+        };
+        // a：全进程计数（未门控）；b：ROI 门控；c：同 a 口径但权限不同；d：同 a 口径。
+        let jobs = BTreeMap::from([
+            (
+                "a".to_string(),
+                job(
+                    "a",
+                    hardware(0.707, "A100", Some(0.01)),
+                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":false}),
+                ),
+            ),
+            (
+                "b".to_string(),
+                job(
+                    "b",
+                    hardware(0.105, "A100", Some(0.01)),
+                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":true}),
+                ),
+            ),
+            (
+                "c".to_string(),
+                job(
+                    "c",
+                    hardware(0.500, "A100", Some(0.01)),
+                    json!({"hw_spec":"hw/1.5","hw_privilege":"root","hw_roi_gated":false}),
+                ),
+            ),
+            (
+                "d".to_string(),
+                job(
+                    "d",
+                    hardware(0.650, "A100", Some(0.01)),
+                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":false}),
+                ),
+            ),
+        ]);
+        let page: LeaderboardPage = serde_json::from_value(json!({
+            "generated_at": 1.0, "excluded": 0, "policy": "x",
+            "groups": [{
+                "group_id": "w1", "board_id": "A", "backend": "k3", "op": "add",
+                "shape": [64, 64], "dtype": "float32", "seed": 1, "warmup": 1,
+                "repetitions": 2, "environment_sha256": "e".repeat(64), "clock": "test",
+                "entries": [ranked("a", 1.0), ranked("b", 2.0), ranked("c", 3.0), ranked("d", 4.0)],
+            }],
+        }))
+        .unwrap();
+        let board = metric_board(page, &LeaderboardQueryMetric::Ipc, &jobs).unwrap();
+        let groups = board["groups"].as_array().unwrap();
+        assert_eq!(
+            groups.len(),
+            3,
+            "未门控 / 门控 / root 权限必须是三个独立的桶：{groups:#?}"
+        );
+        // 每个桶都带出自己的口径，读榜的人才知道这一桶比的是什么。
+        for group in groups {
+            let context = &group["hw_context"];
+            assert!(context["cluster"] == json!("A100"), "{context}");
+            assert!(context["hw_spec"] == json!("hw/1.5"), "{context}");
+        }
+        // a 与 d 口径相同、同在一桶，按 IPC 降序：a(0.707) → d(0.650)。
+        let ungated = groups
+            .iter()
+            .find(|g| {
+                g["hw_context"]["hw_roi_gated"] == json!(false)
+                    && g["hw_context"]["hw_privilege"] == json!("user")
+            })
+            .expect("未门控 + user 权限的桶");
+        let ids: Vec<&str> = ungated["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["job"]["job_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["a", "d"], "同口径内按 IPC 降序");
+        // ROI 门控那条单独成桶，绝不和 0.707 同榜。
+        let gated = groups
+            .iter()
+            .find(|g| g["hw_context"]["hw_roi_gated"] == json!(true))
+            .expect("ROI 门控的桶");
+        assert_eq!(gated["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(gated["entries"][0]["job"]["job_id"], "b");
+        assert_eq!(gated["entries"][0]["metric"]["value"], 0.105);
+        assert!(
+            board["policy"]
+                .as_str()
+                .unwrap()
+                .contains("locked-hw-context"),
+            "policy 必须写明锁了口径"
+        );
+    }
+
+    /// `warning` 入榜但必须带标记；`unstable` 不入榜。
+    #[test]
+    fn warning_rows_are_kept_and_flagged_while_unstable_rows_are_dropped() {
+        let hardware = |ipc: f64, cv_max: Option<f64>| {
+            serde_json::from_value::<HardwareMetrics>(json!({
+                "platform": "spacemit-k3", "perf_version": "7.0.0", "kernel": null,
+                "scope": {"mode":"process","cluster":"A100","duration_ms":1.0,"samples":3,"cv_max":cv_max},
+                "topology": {"cpus_total": 16, "clusters": []},
+                "counters": [],
+                "derived": {"ipc":ipc,"l1d_miss_rate":0.03,"stall_ratio":0.6,"branch_miss_rate":0.01,"core_busy":0.9},
+                "per_cluster": [], "unstable": false, "reason": null
+            }))
+            .unwrap()
+        };
+        let job = |id: &str, hardware: HardwareMetrics| {
+            let mut r =
+                record(serde_json::from_str::<JobRequest>(rvbench_protocol::EXAMPLE_JOB).unwrap());
+            r.job_id = id.into();
+            r.state = JobState::Done;
+            r.evaluation = Some(PhaseResult {
+                status: PhaseStatus::Passed,
+                details: serde_json::from_value(json!({
+                    "correct": true,
+                    "hw_spec": "hw/1.5", "hw_privilege": "user", "hw_roi_gated": false
+                }))
+                .unwrap(),
+                artifacts: Vec::new(),
+                hardware: Some(hardware),
+            });
+            r
+        };
+        let jobs = BTreeMap::from([
+            (
+                "stable".to_string(),
+                job("stable", hardware(0.7, Some(0.01))),
+            ),
+            ("warn".to_string(), job("warn", hardware(0.8, Some(0.07)))),
+            ("bad".to_string(), job("bad", hardware(0.9, Some(0.20)))),
+        ]);
+        let page: LeaderboardPage = serde_json::from_value(json!({
+            "generated_at": 1.0, "excluded": 0, "policy": "x",
+            "groups": [{
+                "group_id": "w1", "board_id": "A", "backend": "k3", "op": "add",
+                "shape": [64, 64], "dtype": "float32", "seed": 1, "warmup": 1,
+                "repetitions": 2, "environment_sha256": "e".repeat(64), "clock": "test",
+                "entries": [ranked("stable", 1.0), ranked("warn", 2.0), ranked("bad", 3.0)],
+            }],
+        }))
+        .unwrap();
+        let board = metric_board(page, &LeaderboardQueryMetric::Ipc, &jobs).unwrap();
+        let entries = board["groups"][0]["entries"].as_array().unwrap();
+        let ids: Vec<&str> = entries
+            .iter()
+            .map(|e| e["job"]["job_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["warn", "stable"], "warning 入榜，unstable 出榜");
+        assert_eq!(entries[0]["stability"], json!("warning"));
+        assert_eq!(
+            entries[0]["stability_warning"],
+            json!(true),
+            "warning 必须带显式标记"
+        );
+        assert_eq!(entries[1]["stability"], json!("stable"));
+        assert_eq!(entries[1]["stability_warning"], Value::Null);
+        assert_eq!(board["excluded"], 1, "unstable 计入 excluded");
+    }
+
     #[test]
     fn flat_projection_lists_values_and_skips_unsupported_units() {
         let hardware: HardwareMetrics = serde_json::from_value(json!({

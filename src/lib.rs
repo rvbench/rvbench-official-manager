@@ -10,6 +10,9 @@ use rvbench_protocol::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub mod auth;
+pub mod feedback_api;
+pub mod feedback_ingest;
+pub mod feedback_store;
 // Declared as console_api (file src/console.rs): a plain `pub mod console;`
 // would shadow the glob-imported rvbench_protocol::console module that lib.rs
 // and observability.rs reference as `console::…`.
@@ -73,6 +76,8 @@ pub struct Manager {
     pub query_limit: tokio::sync::Semaphore,
     pub config: Config,
     pub auth: Arc<auth::AuthState>,
+    /// 四级反馈关系库（L1/L2/L3）。L4 trace 刻意不在这里。
+    pub feedback: feedback_store::FeedbackStore,
     store: Store<ManagerData>,
     client: reqwest::Client,
     _lock: std::fs::File,
@@ -129,6 +134,14 @@ impl Manager {
             bootstrap,
         )
         .await?;
+        let feedback =
+            feedback_store::FeedbackStore::open(&config.data_dir.join("feedback.sqlite"))
+                .map_err(|e| anyhow::anyhow!("cannot open feedback.sqlite: {e}"))?;
+        // 缺表必须立刻炸：反馈端点在缺表时退化成 404，看起来像"这个作业没报告"，
+        // 实际是库没建起来——这种错在半夜排查最费时间。
+        feedback
+            .self_check()
+            .map_err(|e| anyhow::anyhow!("feedback.sqlite self-check failed: {e}"))?;
         Ok(Arc::new(Self {
             console,
             console_cache: console_api::GlobalCache::default(),
@@ -136,6 +149,7 @@ impl Manager {
             query_limit: tokio::sync::Semaphore::new(4),
             config,
             auth,
+            feedback,
             store,
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(3))
@@ -198,6 +212,25 @@ impl Manager {
                     eprintln!("push: {}", e.1);
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+        // 反馈补偿：worker 重启或终态事件丢包时，L2/L3 可能没拉到。
+        // 每轮补拉一次；拉不到就下一轮再来，绝不影响任何作业状态。
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(feedback_ingest::BACKFILL_INTERVAL).await;
+                feedback_ingest::backfill_once(&manager).await;
+            }
+        });
+        // L2/L3 的 TTL 裁剪：每小时一次。L1 永不裁剪（不可变存证）。
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                if let Err(error) = manager.feedback.prune(&now()) {
+                    eprintln!("feedback prune: {error}");
+                }
             }
         });
     }
@@ -289,6 +322,93 @@ impl Manager {
                 Ok(r)
             })
             .await
+    }
+
+    /// 带权限判定的提交入口：普通多租户用户**不能**开 ROI 门控。
+    ///
+    /// ROI 门控会在 worker 上跑 perf 并落 L4 trace 包，成本高且会暴露进程级计数；
+    /// 只有 admin 或作业跑在自己私有 worker 上的用户可以透传。
+    /// 匿名（auth=off / warn）保持既有行为，否则本地联调与 `rvb run --roi-trace` 全废。
+    pub async fn submit_guarded(
+        &self,
+        request: JobRequest,
+        principal: Option<&Principal>,
+    ) -> Result<JobRecord, ApiError> {
+        if wants_roi_trace(&request)
+            && let Some(p) = principal
+            && !p.is_admin
+            && self.auth.config.mode == auth::AuthMode::Enforce
+            && !self.owns_private_worker(p).await
+        {
+            return Err(ApiError(
+                StatusCode::FORBIDDEN,
+                "roi_trace requires admin or a private worker you own; \
+                 drop --roi-trace, or run on your own worker"
+                    .into(),
+            ));
+        }
+        let sub = principal.map(|p| p.sub.clone());
+        self.submit(request, sub).await
+    }
+
+    /// 该用户是否拥有至少一台私有 worker（有私有 worker 就能开 ROI 门控）。
+    async fn owns_private_worker(&self, principal: &Principal) -> bool {
+        let sub = principal.sub.clone();
+        self.auth
+            .workers
+            .ownership()
+            .values()
+            .any(|(owner, public)| !*public && *owner == sub)
+    }
+    /// 读一条作业记录（不含权限检查；调用方负责 `guard_owner`）。
+    pub(crate) async fn record_for(&self, id: &str) -> Result<JobRecord, ApiError> {
+        let key = id.to_string();
+        self.store
+            .tx(move |s| s.jobs.get(&key).cloned().ok_or_else(ApiError::missing))
+            .await
+    }
+
+    /// `exact` 回放的环境可用性：集群里是否还有同 board_id 且声明了该 runtime 的在线 worker。
+    ///
+    /// 只做静态匹配（board + runtime id），不预判容量——容量由调度在提交时决定。
+    pub(crate) async fn environment_available(
+        &self,
+        board_id: &str,
+        runtime: Option<&str>,
+    ) -> Result<bool, ApiError> {
+        let board = board_id.to_string();
+        let runtime =
+            runtime.map(|reference| reference.split('@').next().unwrap_or(reference).to_string());
+        self.store
+            .tx(move |s| {
+                let matched = s.workers.values().any(|node| {
+                    if node.drained || node.info.board_id != board {
+                        return false;
+                    }
+                    match &runtime {
+                        Some(runtime) => node
+                            .info
+                            .runtimes
+                            .as_ref()
+                            .is_some_and(|runtimes| runtimes.iter().any(|r| r.id == *runtime)),
+                        None => true,
+                    }
+                });
+                Ok(matched)
+            })
+            .await
+    }
+
+    /// 提交一次回放请求（复用既有提交路径，保证幂等与租约语义不变）。
+    ///
+    /// 回放必须生成**新** job_id，所以显式清掉 client_request_id：
+    /// 否则同一份请求摘要会被幂等索引命中、返回旧作业，回放就成了空操作。
+    pub(crate) async fn submit_replay(
+        &self,
+        mut request: JobRequest,
+    ) -> Result<JobRecord, ApiError> {
+        request.client_request_id = None;
+        self.submit(request, None).await
     }
     pub async fn claim_page() -> impl IntoResponse {
         Html(workers::CLAIM_HTML)
@@ -446,10 +566,18 @@ impl Manager {
     pub async fn receive(&self, key: String, e: JobEvent) -> Result<Value, ApiError> {
         self.store
             .tx(move |s| {
-                let grant = s.assignments.get(&key).ok_or_else(ApiError::missing)?;
-                let a = &grant.assignment;
+                // grant 被回收（租约过期 / 已重派）后，worker 的终态事件仍必须被接受：
+                // 作业真的跑完了，Manager 却因为找不到 grant 而把它永远留在 queued，
+                // 于是又派新 attempt，worker 侧撞 job_id collision——整个链路死锁。
+                // 判据只看事件自身的一致性 + 该作业当前仍未终态，不依赖 grant 还在。
+                let recycled = !s.assignments.contains_key(&key);
+                let a = if recycled {
+                    e.assignment.clone()
+                } else {
+                    s.assignments[&key].assignment.clone()
+                };
                 let r = &e.record;
-                if digest(a) != digest(&e.assignment)
+                if digest(&a) != digest(&e.assignment)
                     || key != e.assignment.assignment_id
                     || r.job_id != a.job_id
                     || r.worker_id != a.worker_id
@@ -460,6 +588,24 @@ impl Manager {
                     || digest(&r.request) != a.request_sha256
                 {
                     return Err(ApiError::conflict("event ownership/digest mismatch"));
+                }
+                if recycled {
+                    // grant 不在时不能只信事件自述：必须确认这个 worker_id/instance_id
+                    // 确实是当前注册在线的那台，否则任何人都能伪造终态。
+                    let known = s.workers.get(&a.worker_id).is_some_and(|node| {
+                        node.info.instance_id == a.instance_id && node.info.board_id == r.board_id
+                    });
+                    if !known {
+                        return Err(ApiError::conflict(
+                            "recycled grant event from an unknown worker instance",
+                        ));
+                    }
+                    if terminal(&s.jobs[&a.job_id].state) {
+                        // 作业已有终态：重复上报，幂等接受即可，不要回退状态。
+                        let hash = digest(&e);
+                        s.events.insert(e.event_id, hash);
+                        return Ok(json!({"accepted":true,"duplicate":true}));
+                    }
                 }
                 if r.board_id != s.jobs[&a.job_id].board_id
                     || !terminal(&r.state)
@@ -489,11 +635,24 @@ impl Manager {
                 }
                 let mut completed = e.record;
                 completed.submitted_at = s.jobs[&a.job_id].submitted_at.clone();
-                s.jobs.insert(a.job_id.clone(), completed);
+                s.jobs.insert(a.job_id.clone(), completed.clone());
                 s.events.insert(e.event_id, hash);
-                Ok(json!({"accepted":true,"duplicate":false}))
+                // 反馈采集在事务**外**做：它是旁路，不能让一次网络往返把终态事件卡住，
+                // 更不能让采集失败把已经完成的作业回滚掉。
+                Ok(json!({"accepted":true,"duplicate":false,"record":completed}))
             })
             .await
+    }
+
+    /// 终态事件已落库后，把这次 attempt 的 L1/L2/L3 投影进 `feedback.sqlite`。
+    ///
+    /// 由 `events` handler 在 `receive` 成功后调用；失败只留 stderr。
+    pub(crate) async fn ingest_terminal(self: &Arc<Self>, record: &JobRecord) {
+        if !terminal(&record.state) {
+            return;
+        }
+        let seq = feedback_ingest::next_attempt_seq(self, &record.job_id);
+        feedback_ingest::collect(self, record, seq).await;
     }
 }
 /// Scheduling decision is `worker_supports_request`. Contract 1.5.0 removed its legacy
@@ -516,6 +675,26 @@ fn reject_log(worker: &WorkerRegistration, request: &JobRequest, reason: RejectR
 }
 #[cfg(not(debug_assertions))]
 fn reject_log(_: &WorkerRegistration, _: &JobRequest, _: RejectReason) {}
+/// `exact` 回放钉住的 board_id（写在 `attributes.board_id`）。
+///
+/// 只在 `exact` 回放时写入；普通提交没有这个键，调度不受影响。
+fn pinned_board(request: &JobRequest) -> Option<&str> {
+    request
+        .attributes
+        .as_ref()
+        .and_then(|attributes| attributes.additional_properties.get("board_id"))
+        .and_then(Value::as_str)
+}
+
+/// 请求是否显式要求 ROI 门控（worker 侧 AND 门控的另一半）。
+fn wants_roi_trace(request: &JobRequest) -> bool {
+    request
+        .attributes
+        .as_ref()
+        .and_then(|attributes| attributes.additional_properties.get("roi_trace"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 fn allocate(
     s: &mut ManagerData,
     worker: &str,
@@ -596,6 +775,10 @@ fn allocate(
             j.state == JobState::Queued
                 && j.assignment_id.as_ref().is_none_or(|id| !live.contains(id))
                 && supports(&node.info, &j.request)
+                // `exact` 回放把原 board_id 钉在 attributes 里（契约里 attributes 是
+                // opaque metadata，不参与准入）；调度侧必须真的认它，否则"环境没漂移"
+                // 的回放会被派到另一块板子上，那就不叫 exact 了。
+                && pinned_board(&j.request).is_none_or(|board| board == node.info.board_id)
                 && match (worker_public, s.owners.get(&j.job_id)) {
                     (true, _) => true,
                     (false, Some(owner)) => Some(owner) == worker_owner.as_ref(),
@@ -664,6 +847,21 @@ pub fn router(manager: Arc<Manager>) -> Router {
     let job_hw =
         get(observability::hw_metrics).route_layer(require!(auth::Permission::JobReadSelf));
     let job_cancel = delete(cancel).route_layer(require!(auth::Permission::JobCancelSelf));
+    // 四级反馈的读端点同样要过权限门：没有 `auth::guard` 就没有 `Extension<Principal>`，
+    // `guard_owner` 见到 None 直接放行——等于在 Enforce 模式下把鉴权整个绕过去。
+    let feedback_read =
+        get(feedback_api::job_result).route_layer(require!(auth::Permission::JobReadSelf));
+    let feedback_attempts =
+        get(feedback_api::job_attempts).route_layer(require!(auth::Permission::JobReadSelf));
+    let feedback_report =
+        get(feedback_api::job_report).route_layer(require!(auth::Permission::JobReadSelf));
+    let feedback_logs =
+        get(feedback_api::job_logs).route_layer(require!(auth::Permission::JobReadSelf));
+    // 回放会**新建作业**，因此要 JobSubmit 而不是 JobReadSelf。
+    let feedback_replay =
+        post(feedback_api::job_replay).route_layer(require!(auth::Permission::JobSubmit));
+    let feedback_compare =
+        get(feedback_api::compare).route_layer(require!(auth::Permission::JobReadSelf));
     let cluster_register = post(register).route_layer(require!(auth::Permission::WorkerRegister));
     let cluster_claim = post(claim).route_layer(require!(auth::Permission::WorkerExecute));
     let cluster_ack = post(ack).route_layer(require!(auth::Permission::WorkerExecute));
@@ -680,6 +878,13 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/jobs", jobs_write.merge(jobs_read))
         .route("/jobs/{id}", job_read.merge(job_cancel))
         .route("/jobs/{id}/hw-metrics", job_hw)
+        // 四级反馈（M5-2）。刻意没有 /trace：L4 只留 worker 本地。
+        .route("/jobs/{id}/result", feedback_read)
+        .route("/jobs/{id}/attempts", feedback_attempts)
+        .route("/jobs/{id}/report", feedback_report)
+        .route("/jobs/{id}/logs", feedback_logs)
+        .route("/jobs/{id}/replay", feedback_replay)
+        .route("/compare", feedback_compare)
         .merge(auth::routes::router())
         .route("/workers", workers_write.merge(workers_list))
         .route("/workers/{id}/tokens", worker_rotate)
@@ -743,8 +948,9 @@ async fn submit(
     RawJson(v): RawJson,
 ) -> Result<impl IntoResponse, ApiError> {
     let principal = principal.map(|Extension(p)| p);
-    let sub = principal.as_ref().map(|p| p.sub.clone());
-    let r = m.submit(decode("JobRequest", v)?, sub).await?;
+    let r = m
+        .submit_guarded(decode("JobRequest", v)?, principal.as_ref())
+        .await?;
     if let Some(p) = &principal {
         auth::audit::record(
             &m.auth,
@@ -814,10 +1020,24 @@ async fn events(
     Path(id): Path<String>,
     RawJson(v): RawJson,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(
-        m.receive(id, decode("JobEvent", drop_invalid_hardware(v))?)
-            .await?,
-    ))
+    let mut outcome = m
+        .receive(id, decode("JobEvent", drop_invalid_hardware(v))?)
+        .await?;
+    // 只有新落库的终态需要采集；重复事件（duplicate）不重复拉。
+    // 采集要向 worker 发十几次 HTTP，**不能挡住事件回执**：worker 的 outbox
+    // 靠 flush 成功才删，挡住就等于让 worker 反复重放终态事件。
+    if outcome["duplicate"] == json!(false)
+        && let Some(record) = outcome
+            .get("record")
+            .and_then(|value| serde_json::from_value::<JobRecord>(value.clone()).ok())
+    {
+        tokio::spawn(async move { m.ingest_terminal(&record).await });
+    }
+    // `record` 只在事务内用于采集，不进响应体：worker 的回执契约没有这个字段。
+    if let Some(object) = outcome.as_object_mut() {
+        object.remove("record");
+    }
+    Ok(Json(outcome))
 }
 /// A worker whose `hardware` block drifted must not wedge the job: the event is
 /// the only way a terminal record ever lands, and a rejected event would be
@@ -980,6 +1200,7 @@ pub(crate) async fn guard_owner(
         Err(ApiError::missing())
     }
 }
+
 pub(crate) async fn cancel(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
@@ -1177,5 +1398,279 @@ mod tests {
             "re-leasing the job is a new attempt"
         );
         assert_eq!(second.job_id, first.job_id, "the same job is retried");
+    }
+
+    /// grant 被回收后，worker 的终态事件仍必须被接受。
+    ///
+    /// 真实故障：worker 跑完作业后上报终态，但 Manager 已因租约过期回收了 grant，
+    /// `receive` 按 assignment_id 找不到 grant 就 404 —— 作业永远停在 queued，
+    /// Manager 于是又派新 attempt，worker 侧撞 `job_id collision`，整条链路死锁。
+    #[tokio::test]
+    async fn a_terminal_event_survives_a_recycled_grant_but_forged_ones_do_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let m = Manager::open(Config {
+            victoriametrics: None,
+            auth: None,
+            worker_tokens: Vec::new(),
+            listen: "127.0.0.1:0".into(),
+            data_dir: temp.path().into(),
+        })
+        .await
+        .unwrap();
+        let worker = registration("pull-1", id(), "pull", "http://127.0.0.1:1");
+        m.register(worker.clone()).await.unwrap();
+        let request: JobRequest = serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+        m.submit(request.clone(), None).await.unwrap();
+        let assignment = m
+            .claim(claim_for(&worker))
+            .await
+            .unwrap()
+            .expect("first grant");
+
+        // worker 跑完：构造一条合法的终态事件。
+        let mut done = record(request.clone());
+        done.job_id = assignment.job_id.clone();
+        done.worker_id = assignment.worker_id.clone();
+        done.instance_id = assignment.instance_id.clone();
+        done.board_id = worker.board_id.clone();
+        done.attempt_id = Some(assignment.attempt_id.clone());
+        done.assignment_id = Some(assignment.assignment_id.clone());
+        done.lease_id = Some(assignment.lease_id.clone());
+        done.state = JobState::Done;
+        done.finished_at = Some(now());
+        done.compilation = Some(PhaseResult {
+            status: PhaseStatus::Passed,
+            details: Default::default(),
+            artifacts: vec![
+                serde_json::from_value(json!({"name": "candidate", "path": "candidate", "sha256": "a".repeat(64), "size_bytes": 1}))
+                    .unwrap(),
+            ],
+            hardware: None,
+        });
+        done.evaluation = Some(PhaseResult {
+            status: PhaseStatus::Passed,
+            details: serde_json::from_value(json!({"correct": true})).unwrap(),
+            artifacts: vec![
+                serde_json::from_value(json!({"name": "result", "path": "result.json", "sha256": "b".repeat(64), "size_bytes": 1}))
+                    .unwrap(),
+            ],
+            hardware: None,
+        });
+        let event = JobEvent {
+            assignment: assignment.clone(),
+            event_id: format!("{}:terminal", assignment.attempt_id),
+            event_seq: 1,
+            record: done.clone(),
+        };
+
+        // 回收 grant：Manager 侧把 assignment 删掉，模拟租约过期被清理。
+        let key = assignment.assignment_id.clone();
+        m.store
+            .tx(move |s| {
+                s.assignments.remove(&key);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // 回收后仍必须接受，否则作业永远停在 queued。
+        let outcome = m
+            .receive(assignment.assignment_id.clone(), event.clone())
+            .await
+            .expect("a terminal event must survive a recycled grant");
+        assert_eq!(outcome["accepted"], json!(true));
+        let stored = m.record_for(&assignment.job_id).await.unwrap();
+        assert_eq!(
+            stored.state,
+            JobState::Done,
+            "作业必须落到终态，而不是永远 queued"
+        );
+
+        // 同一事件重放：幂等接受，不回退。
+        let replay = m
+            .receive(assignment.assignment_id.clone(), event)
+            .await
+            .expect("replay must be idempotent");
+        assert_eq!(replay["duplicate"], json!(true));
+
+        // 伪造：未注册的 worker_id 必须被拒。
+        let mut forged = record(request);
+        forged.job_id = assignment.job_id.clone();
+        forged.worker_id = "not-registered".into();
+        forged.instance_id = assignment.instance_id.clone();
+        forged.board_id = worker.board_id.clone();
+        forged.attempt_id = Some(assignment.attempt_id.clone());
+        forged.assignment_id = Some(assignment.assignment_id.clone());
+        forged.lease_id = Some(assignment.lease_id.clone());
+        forged.state = JobState::Done;
+        forged.finished_at = Some(now());
+        forged.compilation = done.compilation.clone();
+        forged.evaluation = done.evaluation.clone();
+        let forged_event = JobEvent {
+            assignment: assignment.clone(),
+            event_id: format!("{}:terminal", assignment.attempt_id),
+            event_seq: 1,
+            record: forged,
+        };
+        let error = m
+            .receive(assignment.assignment_id.clone(), forged_event)
+            .await
+            .expect_err("a forged worker must be refused");
+        assert_eq!(error.0, StatusCode::CONFLICT);
+    }
+
+    /// 六条反馈端点在 `AuthMode::Enforce` 下必须拒绝匿名。
+    ///
+    /// 没有这条测试，`route_layer(require!(...))` 被漏掉时谁也不会发现：
+    /// handler 里的 `guard_owner` 见到 `Extension<Principal>` 为 None 直接放行，
+    /// 于是匿名可以读任何人的 L1/L2/L3。`AuthMode::Off` 下这些端点必须照常可用，
+    /// 否则本地联调全废——所以两种模式都要钉。
+    #[tokio::test]
+    async fn feedback_routes_are_guarded_in_enforce_mode_and_open_when_auth_is_off() {
+        async fn probe(mode: auth::AuthMode) -> Vec<(String, StatusCode)> {
+            let temp = tempfile::tempdir().unwrap();
+            let m = Manager::open(Config {
+                victoriametrics: None,
+                auth: Some(auth::AuthConfig {
+                    mode,
+                    // Enforce 模式启动时要求 public_base_url（OAuth 回调用）。
+                    public_base_url: Some("http://127.0.0.1:1".into()),
+                    ..Default::default()
+                }),
+                worker_tokens: Vec::new(),
+                listen: "127.0.0.1:0".into(),
+                data_dir: temp.path().into(),
+            })
+            .await
+            .unwrap();
+            let app = router(m);
+            // 用真实 HTTP 打一次：router 挂在真实 listener 上，
+            // 免得为了一次 oneshot 给 Cargo.toml 加一个 dev-dependency。
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(axum::serve(listener, app).into_future());
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            let mut out = Vec::new();
+            for (method, uri) in [
+                ("GET", "/jobs/whatever/result".to_string()),
+                ("GET", "/jobs/whatever/attempts".to_string()),
+                ("GET", "/jobs/whatever/report".to_string()),
+                ("GET", "/jobs/whatever/logs".to_string()),
+                ("POST", "/jobs/whatever/replay".to_string()),
+                ("GET", "/compare?base=a&target=b".to_string()),
+            ] {
+                let response = client
+                    .request(
+                        reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                        format!("http://{addr}{uri}"),
+                    )
+                    .header("content-type", "application/json")
+                    .body("{}")
+                    .send()
+                    .await
+                    .unwrap();
+                out.push((format!("{method} {uri}"), response.status()));
+            }
+            server.abort();
+            out
+        }
+
+        // Enforce：全部 401。绝不能是 404（作业不存在）或 200。
+        for (route, status) in probe(auth::AuthMode::Enforce).await {
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{route} 在 Enforce 下必须拒绝匿名（拿到 {status}）"
+            );
+        }
+        // Off：路由可达。作业不存在所以是 404，不是 401。
+        for (route, status) in probe(auth::AuthMode::Off).await {
+            assert_ne!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{route} 在 auth=off 下不能要求登录（拿到 {status}）"
+            );
+        }
+    }
+
+    /// ROI 门控的权限边界：普通多租户用户不能开，admin 与 auth=off 可以。
+    ///
+    /// ROI 门控会在 worker 上跑 perf 并落 L4 trace 包；让它对所有人开放，
+    /// 等于给任意用户一个"在共享板上开 perf"的通道。
+    #[tokio::test]
+    async fn roi_trace_is_admin_or_private_worker_only_in_enforce_mode() {
+        async fn submit_with(
+            mode: auth::AuthMode,
+            admin: bool,
+            roi: bool,
+        ) -> Result<(), StatusCode> {
+            let temp = tempfile::tempdir().unwrap();
+            let m = Manager::open(Config {
+                victoriametrics: None,
+                auth: Some(auth::AuthConfig {
+                    mode,
+                    public_base_url: Some("http://127.0.0.1:1".into()),
+                    ..Default::default()
+                }),
+                worker_tokens: Vec::new(),
+                listen: "127.0.0.1:0".into(),
+                data_dir: temp.path().into(),
+            })
+            .await
+            .unwrap();
+            let mut request: JobRequest =
+                serde_json::from_str(rvbench_protocol::EXAMPLE_JOB).unwrap();
+            if roi {
+                request.attributes =
+                    Some(serde_json::from_value(json!({"roi_trace": true})).expect("attributes"));
+            }
+            let principal = Principal {
+                sub: "user:someone".into(),
+                login: "someone".into(),
+                name: None,
+                email: None,
+                avatar_url: None,
+                provider: "test".into(),
+                roles: Vec::new(),
+                permissions: Vec::new(),
+                roles_stale: false,
+                is_admin: admin,
+                session_kind: "test".into(),
+                session_expires_at: 0.0,
+                session_sha256: String::new(),
+                first_seen: 0.0,
+                last_seen: 0.0,
+            };
+            m.submit_guarded(request, Some(&principal))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.0)
+        }
+
+        // Enforce + 普通用户 + roi_trace → 403
+        assert_eq!(
+            submit_with(auth::AuthMode::Enforce, false, true).await,
+            Err(StatusCode::FORBIDDEN),
+            "Enforce 下普通用户开 roi_trace 必须被拒"
+        );
+        // Enforce + 普通用户 + 不开 → 通过
+        assert_eq!(
+            submit_with(auth::AuthMode::Enforce, false, false).await,
+            Ok(())
+        );
+        // Enforce + admin + roi_trace → 通过
+        assert_eq!(
+            submit_with(auth::AuthMode::Enforce, true, true).await,
+            Ok(())
+        );
+        // Off + 普通用户 + roi_trace → 通过（本地联调不能被误伤）
+        assert_eq!(
+            submit_with(auth::AuthMode::Off, false, true).await,
+            Ok(()),
+            "auth=off 下不能拦 roi_trace，否则本地联调全废"
+        );
     }
 }

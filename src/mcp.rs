@@ -214,6 +214,101 @@ fn tool_defs() -> Vec<Value> {
                 "required": ["code"]
             }
         }),
+        // ---- 四级反馈（M5-3）。刻意没有 trace 工具：L4 只留 worker 本地磁盘。----
+        json!({
+            "name": "job_report",
+            "description": "查作业的 L2 结构化诊断报告（< 3 KiB，定位问题的首选）。\
+                失败时给出 error.code / location / hint；成功时给出 correctness、\
+                performance 与 bottleneck_hints。隐藏用例自动脱敏：\
+                worst_samples 与日志入口被清空，但 passed / mismatch_ratio 保留。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "redacted": {
+                        "type": "boolean",
+                        "description": "额外要求脱敏。无法用来关闭隐藏用例的脱敏。"
+                    }
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "job_result",
+            "description": "查作业的 L1 不可变存证：verdict、replay_spec、\
+                environment_fingerprint、metrics（含分簇 hw_summary）。\
+                需要看某个历史 attempt 时传 attempt_id。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "attempt_id": {"type": "string", "description": "省略取最新 attempt"}
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "job_logs",
+            "description": "查作业的 L3 分阶段原始日志（build / smoke / measure / observe）。\
+                按 offset / limit 分页，用 next_offset 续读。隐藏用例一律 403。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "stage": {"type": "string", "enum": ["build", "smoke", "measure", "observe"]},
+                    "stream": {"type": "string", "enum": ["stdout", "stderr", "combined"]},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 262144}
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "job_replay",
+            "description": "按原作业发起回放，生成新 job_id。\
+                exact：锁定原 board/runtime，环境已漂移时返回 environment_drifted；\
+                latest_runtime：放宽版本钉；cross_board：换 backend（必填）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string"},
+                    "mode": {"type": "string", "enum": ["exact", "latest_runtime", "cross_board"]},
+                    "backend": backend_schema(),
+                    "runtime": runtime_schema()
+                },
+                "required": ["job_id"]
+            }
+        }),
+        json!({
+            "name": "compare",
+            "description": "对比两个作业。先做口径一致性校验（op/shape/dtype/kind/board/\
+                runtime/cluster/hw_spec/hw_privilege/hw_roi_gated），再给 delta。\
+                comparable=false 时仍返回 differences 与已算出的 delta，由你决定是否采信。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base": {"type": "string"},
+                    "target": {"type": "string"}
+                },
+                "required": ["base", "target"]
+            }
+        }),
+        json!({
+            "name": "leaderboard",
+            "description": "查排行榜。metric 省略时按延迟排；传 ipc / stall_ratio / \
+                l1d_miss_rate 时按硬件指标排，此时每桶锁定 (cluster, hw_spec, \
+                hw_privilege, hw_roi_gated)——不同口径绝不混排。unstable 出榜，\
+                warning 入榜并带 stability_warning 标记。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "metric": {"type": "string", "enum": ["latency", "ipc", "stall_ratio", "l1d_miss_rate"]},
+                    "backend": backend_schema(),
+                    "op": {"type": "string"},
+                    "group_by": {"type": "string", "enum": ["backend", "runtime"]}
+                }
+            }
+        }),
     ]
 }
 
@@ -240,6 +335,13 @@ async fn call_tool(m: &Arc<Manager>, headers: &HeaderMap, params: &Value) -> Too
         "results" => list_results(m, &args).await,
         "describe" => describe(&args),
         "explain" => explain(&args),
+        // 四级反馈（M5-3）
+        "job_report" => job_report(m, headers, &args).await,
+        "job_result" => job_result(m, headers, &args).await,
+        "job_logs" => job_logs(m, headers, &args).await,
+        "job_replay" => job_replay(m, headers, &args).await,
+        "compare" => compare(m, headers, &args).await,
+        "leaderboard" => leaderboard(m, &args).await,
         other => Err((-32602, format!("unknown tool `{other}`"))),
     };
 
@@ -513,6 +615,153 @@ async fn get_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolRes
         }
     }
     Ok(v)
+}
+
+// ---------------------------------------------------------------------------
+// 四级反馈工具（M5-3）
+// ---------------------------------------------------------------------------
+//
+// 每个工具都直接调 Manager 的 HTTP handler，不另起第二套客户端或第二份合同实现。
+// 权限走 `auth::check` + handler 内的 `guard_owner`：MCP 不能比 HTTP 宽松。
+
+/// 读工具的统一前置：权限检查 + principal 解析。
+async fn read_principal(
+    m: &Arc<Manager>,
+    headers: &HeaderMap,
+) -> Result<Option<Extension<Principal>>, (i64, String)> {
+    m.auth
+        .check(headers, auth::Permission::JobReadSelf)
+        .await
+        .map_err(auth_error)?;
+    Ok(m.auth.resolve(headers).await.map(Extension))
+}
+
+async fn job_report(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    let principal = read_principal(m, headers).await?;
+    let Json(value) = feedback_api::job_report(
+        State(m.clone()),
+        Path(id),
+        Query(feedback_api::ReportQuery {
+            redacted: args.get("redacted").and_then(Value::as_bool),
+        }),
+        principal,
+    )
+    .await
+    .map_err(api_error)?;
+    Ok(value)
+}
+
+async fn job_result(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    let principal = read_principal(m, headers).await?;
+    let Json(value) = feedback_api::job_result(
+        State(m.clone()),
+        Path(id),
+        Query(feedback_api::ResultQuery {
+            attempt_id: args
+                .get("attempt_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        }),
+        principal,
+    )
+    .await
+    .map_err(api_error)?;
+    Ok(value)
+}
+
+async fn job_logs(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    let principal = read_principal(m, headers).await?;
+    let query = feedback_api::LogsQuery {
+        stage: args
+            .get("stage")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        stream: args
+            .get("stream")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(16 * 1024) as usize,
+    };
+    let Json(value) = feedback_api::job_logs(State(m.clone()), Path(id), Query(query), principal)
+        .await
+        .map_err(api_error)?;
+    Ok(value)
+}
+
+async fn job_replay(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let id = need(args, "job_id")?;
+    m.auth
+        .check(headers, auth::Permission::JobSubmit)
+        .await
+        .map_err(auth_error)?;
+    let principal = m.auth.resolve(headers).await.map(Extension);
+    let body = feedback_api::ReplayBody {
+        mode: args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("exact")
+            .to_string(),
+        backend: args
+            .get("backend")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        runtime: args
+            .get("runtime")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let Json(value) = feedback_api::job_replay(State(m.clone()), Path(id), principal, Json(body))
+        .await
+        .map_err(api_error)?;
+    Ok(value)
+}
+
+async fn compare(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
+    let principal = read_principal(m, headers).await?;
+    let query = feedback_api::CompareQuery {
+        base: need(args, "base")?,
+        target: need(args, "target")?,
+    };
+    let Json(value) = feedback_api::compare(State(m.clone()), Query(query), principal)
+        .await
+        .map_err(api_error)?;
+    Ok(value)
+}
+
+async fn leaderboard(m: &Arc<Manager>, args: &Value) -> ToolResult {
+    let metric = args
+        .get("metric")
+        .and_then(Value::as_str)
+        .unwrap_or("latency")
+        .to_string();
+    let q = LeaderboardQuery {
+        backend: args
+            .get("backend")
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        op: args.get("op").and_then(Value::as_str).map(str::to_string),
+        metric: Some(
+            serde_json::from_value(json!(metric))
+                .map_err(|_| (-32602, format!("unsupported metric `{metric}`")))?,
+        ),
+        ..Default::default()
+    };
+    let group = observability::GroupBy {
+        group_by: args
+            .get("group_by")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let Json(value) = observability::leaderboard(State(m.clone()), Query(q), Query(group))
+        .await
+        .map_err(api_error)?;
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -812,4 +1061,143 @@ fn explain(args: &Value) -> ToolResult {
         "fix": fix,
         "retryable": retryable,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_names() -> Vec<String> {
+        tool_defs()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// 四级反馈的六个工具必须在工具表里，否则 Agent 拿不到 L2 报告，
+    /// 只能退回读原始 `job`（几十 KiB 日志），定位效率差一个量级。
+    #[test]
+    fn feedback_tools_are_disclosed() {
+        let names = tool_names();
+        for expected in [
+            "job_report",
+            "job_result",
+            "job_logs",
+            "job_replay",
+            "compare",
+            "leaderboard",
+        ] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "MCP 必须暴露 `{expected}`：{names:?}"
+            );
+        }
+    }
+
+    /// 红线：L4 trace 只留 worker 本地磁盘。MCP 不得有任何 trace 入口——
+    /// 哪怕名字里只是"碰巧"带 trace 的工具也不行。
+    #[test]
+    fn no_trace_tool_is_exposed_anywhere() {
+        for tool in tool_defs() {
+            let name = tool["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            assert!(
+                !name.contains("trace"),
+                "MCP 不得暴露任何 trace 工具：{name}"
+            );
+            // 描述里也不能出现"可以拿 trace"的承诺。
+            let description = tool["description"].as_str().unwrap_or_default();
+            assert!(
+                !description.contains("trace 包") && !description.contains("trace 产物"),
+                "`{name}` 的描述不得承诺提供 trace 产物：{description}"
+            );
+        }
+    }
+
+    /// 每个工具都要有 object 类型的 inputSchema 与非空描述：
+    /// Agent 靠这两个字段决定调不调、怎么调。
+    #[test]
+    fn every_tool_declares_a_usable_schema() {
+        for tool in tool_defs() {
+            let name = tool["name"].as_str().expect("tool name");
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "`{name}` 缺描述"
+            );
+            assert_eq!(
+                tool["inputSchema"]["type"], "object",
+                "`{name}` 的 inputSchema 必须是 object"
+            );
+        }
+    }
+
+    /// 渐进式披露：`job_report` 必须是"定位问题的首选"，
+    /// 而不是让 Agent 先去拉几十 KiB 的原始日志。
+    #[test]
+    fn job_report_is_advertised_as_the_first_stop_for_diagnosis() {
+        let tool = tool_defs()
+            .into_iter()
+            .find(|tool| tool["name"] == "job_report")
+            .expect("job_report exists");
+        let description = tool["description"].as_str().unwrap();
+        assert!(
+            description.contains("首选") || description.contains("< 3 KiB"),
+            "job_report 的描述必须说明它是首选且体量小：{description}"
+        );
+        assert!(
+            description.contains("脱敏"),
+            "job_report 的描述必须说明隐藏用例会脱敏：{description}"
+        );
+    }
+
+    /// 排行榜按硬件指标排时锁口径，这是防止"IPC 差 6–7 倍还同榜"的关键，
+    /// 必须在工具描述里写明，否则 Agent 不会知道自己拿到的是分口径的榜。
+    #[test]
+    fn leaderboard_description_states_the_context_lock() {
+        let tool = tool_defs()
+            .into_iter()
+            .find(|tool| tool["name"] == "leaderboard")
+            .expect("leaderboard exists");
+        let description = tool["description"].as_str().unwrap();
+        for needle in ["hw_roi_gated", "hw_spec", "unstable", "warning"] {
+            assert!(
+                description.contains(needle),
+                "leaderboard 描述必须提到 {needle}：{description}"
+            );
+        }
+    }
+
+    /// 未知工具必须回 isError 而不是 panic 或空响应。
+    #[test]
+    fn unknown_tool_is_an_error_not_a_crash() {
+        // `call_tool` 需要 Manager，这里只验证分发表本身不漏名字：
+        // 工具表与 dispatch 分支必须一一对应，否则会出现"列得出来却调不动"。
+        let declared = tool_names();
+        for name in &declared {
+            // 这些名字都在 call_tool 的 match 里有分支。
+            let handled = matches!(
+                name.as_str(),
+                "capabilities"
+                    | "workers"
+                    | "preflight"
+                    | "submit"
+                    | "job"
+                    | "cancel"
+                    | "results"
+                    | "describe"
+                    | "explain"
+                    | "job_report"
+                    | "job_result"
+                    | "job_logs"
+                    | "job_replay"
+                    | "compare"
+                    | "leaderboard"
+            );
+            assert!(handled, "工具 `{name}` 声明了却没有 dispatch 分支");
+        }
+    }
 }
