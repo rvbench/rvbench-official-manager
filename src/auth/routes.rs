@@ -60,20 +60,26 @@ fn origin_ok(headers: &HeaderMap, m: &Manager) -> bool {
     let Some(base) = m.auth.config.base_url() else {
         return true;
     };
-    let Some(origin) = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|o| reqwest::Url::parse(o).ok())
-    else {
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
         return true;
     };
-    origin.host_str() == base.host_str()
+    let Some(origin) = raw_origin
+        .to_str()
+        .ok()
+        .and_then(|o| reqwest::Url::parse(o).ok())
+    else {
+        return false;
+    };
+    origin.scheme() == base.scheme()
+        && origin.host_str() == base.host_str()
         && origin.port_or_known_default() == base.port_or_known_default()
 }
 fn redirect_response(location: &str, cookies: Vec<String>) -> Response {
     let mut r = StatusCode::FOUND.into_response();
-    r.headers_mut()
-        .insert(header::LOCATION, location.parse().unwrap());
+    let loc = location
+        .parse()
+        .unwrap_or_else(|_| header::HeaderValue::from_static("/ui"));
+    r.headers_mut().insert(header::LOCATION, loc);
     for c in cookies {
         if let Ok(v) = c.parse() {
             r.headers_mut().append(header::SET_COOKIE, v);
@@ -588,10 +594,9 @@ async fn tokens_list(
     let items = m
         .auth
         .db
-        .call(move |c| store::list_sessions(c, &sub))
+        .call(move |c| store::list_token_sessions(c, &sub))
         .await?;
     Ok(Json(json!({"items": items.iter()
-        .filter(|s| s.kind == "cli" || s.kind == "token")
         .map(|s| json!({
             "id": s.id16(),
             "kind": s.kind,
@@ -662,13 +667,15 @@ async fn me_delete(
     if body["confirm_login"].as_str() != Some(p.login.as_str()) {
         return Err(AuthError::bad("confirm_login must match the current login"));
     }
-    let config_others = m.auth.admins.iter().filter(|a| **a != p.sub).count();
-    let db_admins = m.auth.db.call(store::admin_grant_subs).await?;
-    let db_others = db_admins.iter().filter(|s| **s != p.sub).count();
-    if config_others == 0 && db_others == 0 {
-        return Err(AuthError::conflict(
-            "cannot delete the last admin; grant admin to someone else first",
-        ));
+    if p.is_admin {
+        let config_others = m.auth.admins.iter().filter(|a| **a != p.sub).count();
+        let db_admins = m.auth.db.call(store::admin_grant_subs).await?;
+        let db_others = db_admins.iter().filter(|s| **s != p.sub).count();
+        if config_others == 0 && db_others == 0 {
+            return Err(AuthError::conflict(
+                "cannot delete the last admin; grant admin to someone else first",
+            ));
+        }
     }
     let now = rvbench_protocol::seconds();
     let sub = p.sub.clone();
@@ -677,10 +684,7 @@ async fn me_delete(
         .db
         .call(move |c| {
             // Count before the tombstone so the audit detail can carry it.
-            let live = store::list_sessions(c, &sub)?
-                .iter()
-                .filter(|s| s.revoked_at.is_none())
-                .count() as u64;
+            let live = store::count_live_sessions(c, &sub)?;
             let gone = store::tombstone_principal(c, &sub, now)?.is_some();
             Ok((live, gone))
         })
@@ -752,10 +756,20 @@ async fn users_list(
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
     let (search, role) = (q.get("q").cloned(), q.get("role").cloned());
+    let config_admins = m.auth.admins.clone();
     let (rows, has_more) = m
         .auth
         .db
-        .call(move |c| store::list_users(c, search.as_deref(), role.as_deref(), limit, offset))
+        .call(move |c| {
+            store::list_users(
+                c,
+                search.as_deref(),
+                role.as_deref(),
+                &config_admins,
+                limit,
+                offset,
+            )
+        })
         .await?;
     let items = rows
         .iter()

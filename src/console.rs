@@ -802,7 +802,8 @@ pub async fn instance(
         return Err(AuthError::forbidden("admin role required"));
     }
     // ledger = the ManagerData snapshot file (manager.sqlite) written by Store.
-    let ledger_bytes = std::fs::metadata(m.config.data_dir.join("manager.sqlite"))
+    let ledger_bytes = tokio::fs::metadata(m.config.data_dir.join("manager.sqlite"))
+        .await
         .map(|md| md.len() as i64)
         .unwrap_or(0);
     Ok(Json(json!({

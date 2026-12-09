@@ -122,7 +122,7 @@ pub fn rotate_token(
     now: f64,
 ) -> rusqlite::Result<bool> {
     Ok(c.execute(
-        "UPDATE workers SET token_sha256=?2, token_prefix=?3, status=CASE WHEN status='revoked' THEN 'revoked' ELSE 'active' END, created_at=?4 WHERE worker_id=?1",
+        "UPDATE workers SET token_sha256=?2, token_prefix=?3, status=CASE WHEN status='revoked' THEN 'revoked' WHEN last_seen IS NOT NULL THEN 'active' ELSE 'pending' END, created_at=?4 WHERE worker_id=?1",
         params![worker_id, sha, prefix, now],
     )? > 0)
 }

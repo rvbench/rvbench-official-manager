@@ -78,6 +78,8 @@ $('denyBtn').onclick=async()=>{if(!current)return;
   try{await api('/claims/'+current.code+'/deny',{method:'POST'});$('claimCard').hidden=true;$('codeErr').textContent='已拒绝。';current=null;refreshClaims()}
   catch(e){$('codeErr').textContent=e.message}};
 let timer=null;
-document.addEventListener('visibilitychange',()=>{if(document.hidden){clearInterval(timer);timer=null}else{refreshClaims();timer=setInterval(refreshClaims,10000)}});
-(async()=>{await refreshMe();await refreshClaims();if(initial){$('code').value=initial;find()}timer=setInterval(refreshClaims,10000)})();
+function stopPoll(){if(timer){clearInterval(timer);timer=null}}
+function startPoll(){stopPoll();if(me&&!document.hidden)timer=setInterval(refreshClaims,10000)}
+document.addEventListener('visibilitychange',()=>{if(document.hidden){stopPoll()}else if(me){refreshClaims();startPoll()}});
+(async()=>{await refreshMe();if(me){await refreshClaims();if(initial){$('code').value=initial;find()}startPoll()}})();
 </script></body></html>

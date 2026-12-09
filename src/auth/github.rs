@@ -14,11 +14,14 @@ pub struct Github {
     api_base: String,
 }
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-fn http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .build()
-        .unwrap_or_default()
+fn http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(TIMEOUT)
+            .build()
+            .unwrap_or_default()
+    })
 }
 fn map_error(e: reqwest::Error) -> AuthError {
     AuthError::provider_unavailable(format!("github request failed: {e}"))

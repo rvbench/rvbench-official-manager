@@ -328,7 +328,7 @@ async fn call_tool(m: &Arc<Manager>, headers: &HeaderMap, params: &Value) -> Too
     let outcome = match name {
         "capabilities" => capabilities(m, headers, &args).await,
         "workers" => list_workers(m, headers).await,
-        "preflight" => preflight(m, &args).await,
+        "preflight" => preflight(m, headers, &args).await,
         "submit" => submit_job(m, headers, &args).await,
         "job" => get_job(m, headers, &args).await,
         "cancel" => cancel_job(m, headers, &args).await,
@@ -586,11 +586,11 @@ async fn list_results(m: &Arc<Manager>, args: &Value) -> ToolResult {
 
 async fn get_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
     let id = need(args, "job_id")?;
-    m.auth
+    let principal = m
+        .auth
         .check(headers, auth::Permission::JobReadSelf)
         .await
         .map_err(auth_error)?;
-    let principal = m.auth.resolve(headers).await;
     let Json(record) = self::job(
         State(m.clone()),
         Path(id),
@@ -629,11 +629,12 @@ async fn read_principal(
     m: &Arc<Manager>,
     headers: &HeaderMap,
 ) -> Result<Option<Extension<Principal>>, (i64, String)> {
-    m.auth
+    let principal = m
+        .auth
         .check(headers, auth::Permission::JobReadSelf)
         .await
         .map_err(auth_error)?;
-    Ok(m.auth.resolve(headers).await.map(Extension))
+    Ok(principal.map(Extension))
 }
 
 async fn job_report(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
@@ -697,11 +698,12 @@ async fn job_logs(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolRe
 
 async fn job_replay(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
     let id = need(args, "job_id")?;
-    m.auth
+    let principal = m
+        .auth
         .check(headers, auth::Permission::JobSubmit)
         .await
-        .map_err(auth_error)?;
-    let principal = m.auth.resolve(headers).await.map(Extension);
+        .map_err(auth_error)?
+        .map(Extension);
     let body = feedback_api::ReplayBody {
         mode: args
             .get("mode")
@@ -773,41 +775,58 @@ async fn submit_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> Tool
         .auth
         .check(headers, auth::Permission::JobSubmit)
         .await
-        .map_err(auth_error)?
-        .or(m.auth.resolve(headers).await);
+        .map_err(auth_error)?;
 
     let raw = args
         .get("request")
         .cloned()
         .ok_or((-32602, "missing `request`".into()))?;
     let request: JobRequest = decode("JobRequest", raw).map_err(api_error)?;
-    let sub = principal.as_ref().map(|p| p.sub.clone());
-    let record = m.submit(request, sub).await.map_err(api_error)?;
+    let record = m
+        .submit_guarded(request, principal.as_ref())
+        .await
+        .map_err(api_error)?;
     Ok(json!({"job_id": record.job_id, "state": record.state}))
 }
 
 async fn cancel_job(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
     let id = need(args, "job_id")?;
-    m.auth
+    let principal = m
+        .auth
         .check(headers, auth::Permission::JobCancelSelf)
         .await
         .map_err(auth_error)?;
-    let principal = m.auth.resolve(headers).await;
     let Json(record) = self::cancel(State(m.clone()), Path(id), principal.map(Extension))
         .await
         .map_err(api_error)?;
     Ok(json!({"job_id": record.job_id, "state": record.state}))
 }
 
-async fn preflight(m: &Arc<Manager>, args: &Value) -> ToolResult {
+async fn preflight(m: &Arc<Manager>, headers: &HeaderMap, args: &Value) -> ToolResult {
     let request = build_request(args)?;
     let now = seconds();
+    let viewer = m.auth.resolve(headers).await;
+    let is_admin = viewer.as_ref().is_some_and(|p| p.is_admin);
+    let viewer_sub = viewer.as_ref().map(|p| p.sub.clone());
+    let registry = m.auth.workers.clone();
 
     let nodes: Vec<(String, WorkerRegistration, bool, f64)> = m
         .store
-        .tx(|s| {
+        .tx(move |s| {
             Ok(s.workers
                 .values()
+                .filter(|n| {
+                    let record = registry.get(&n.info.worker_id);
+                    let public = record.as_ref().is_none_or(|r| r.is_public());
+                    let owner_sub = record.as_ref().map(|r| r.owner_sub.clone());
+                    public
+                        || is_admin
+                        || match (&viewer_sub, &owner_sub) {
+                            (Some(v), Some(o)) => v == o,
+                            (Some(v), None) => v == "org:rvbench",
+                            _ => false,
+                        }
+                })
                 .map(|n| {
                     (
                         n.info.worker_id.clone(),

@@ -301,16 +301,30 @@ pub(crate) async fn approve(
         last_seen: None,
         revoked_at: None,
     };
-    // Reserve the claim first (one-shot pending→approved); only the winner
-    // inserts the worker record. Concurrent approvers see 409.
+    // Reserve the claim and insert the worker record in a single SQLite transaction
+    // so a worker_id collision never leaves an approved claim with an orphan token.
     let won = m
         .auth
         .db
         .call({
-            let (code, owner, plain) = (code.clone(), record.owner_sub.clone(), plain.clone());
+            let (code, record, plain) = (code.clone(), record.clone(), plain.clone());
             move |c| {
-                store::decide_claim(c, &code, "approved", Some(&owner), Some(&plain), now)
-                    .map_err(AuthError::internal)
+                let tx = c.unchecked_transaction().map_err(AuthError::internal)?;
+                let ok = store::decide_claim(
+                    &tx,
+                    &code,
+                    "approved",
+                    Some(&record.owner_sub),
+                    Some(&plain),
+                    now,
+                )
+                .map_err(AuthError::internal)?;
+                if !ok {
+                    return Ok(false);
+                }
+                store::insert_worker(&tx, &record).map_err(AuthError::internal)?;
+                tx.commit().map_err(AuthError::internal)?;
+                Ok(true)
             }
         })
         .await?;
@@ -321,13 +335,6 @@ pub(crate) async fn approve(
             "claim already handled",
         ));
     }
-    m.auth
-        .db
-        .call({
-            let record = record.clone();
-            move |c| store::insert_worker(c, &record).map_err(AuthError::internal)
-        })
-        .await?;
     m.auth.workers.upsert(record.clone());
     crate::auth::audit::record(
         &m.auth,

@@ -168,7 +168,14 @@ impl Manager {
         let auth = self.auth.clone();
         tokio::spawn(async move {
             loop {
-                auth.db.cleanup_sync(seconds());
+                let now = seconds();
+                let _ = auth
+                    .db
+                    .call(move |c| {
+                        let _ = auth::store::cleanup_expired_states(c, now);
+                        Ok(())
+                    })
+                    .await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
@@ -178,13 +185,10 @@ impl Manager {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                let dirty: Vec<_> = auth
-                    .heartbeats
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .into_iter()
-                    .collect();
+                let dirty: Vec<_> = {
+                    let mut map = auth.heartbeats.lock().unwrap();
+                    std::mem::take(&mut *map).into_iter().collect()
+                };
                 if !dirty.is_empty() {
                     let _ = auth
                         .db
@@ -406,12 +410,10 @@ impl Manager {
     pub(crate) async fn submit_replay(
         &self,
         mut request: JobRequest,
+        principal: Option<&Principal>,
     ) -> Result<JobRecord, ApiError> {
         request.client_request_id = None;
-        self.submit(request, None).await
-    }
-    pub async fn claim_page() -> impl IntoResponse {
-        Html(workers::CLAIM_HTML)
+        self.submit_guarded(request, principal).await
     }
     pub async fn register(&self, info: WorkerRegistration) -> Result<Value, ApiError> {
         validate(
@@ -550,9 +552,12 @@ impl Manager {
                 if renew && !grant.acknowledged {
                     return Err(ApiError::conflict("assignment not acknowledged"));
                 }
+                let r = s.jobs.get_mut(&a.job_id).ok_or_else(ApiError::missing)?;
+                if r.assignment_id.as_deref() != Some(a.assignment_id.as_str()) {
+                    return Err(ApiError::conflict("assignment superseded"));
+                }
                 grant.acknowledged = true;
                 grant.lease_until = seconds() + 30.0;
-                let r = s.jobs.get_mut(&a.job_id).unwrap();
                 if !terminal(&r.state) {
                     r.state = JobState::Running;
                     if r.started_at.is_none() {
@@ -600,14 +605,25 @@ impl Manager {
                             "recycled grant event from an unknown worker instance",
                         ));
                     }
-                    if terminal(&s.jobs[&a.job_id].state) {
+                    let existing = s.jobs.get(&a.job_id).ok_or_else(ApiError::missing)?;
+                    if terminal(&existing.state) {
                         // 作业已有终态：重复上报，幂等接受即可，不要回退状态。
                         let hash = digest(&e);
                         s.events.insert(e.event_id, hash);
                         return Ok(json!({"accepted":true,"duplicate":true}));
                     }
+                    if existing
+                        .attempt_id
+                        .as_ref()
+                        .is_some_and(|cur| cur != &a.attempt_id)
+                    {
+                        return Err(ApiError::conflict(
+                            "recycled grant superseded by a newer attempt",
+                        ));
+                    }
                 }
-                if r.board_id != s.jobs[&a.job_id].board_id
+                let existing_job = s.jobs.get(&a.job_id).ok_or_else(ApiError::missing)?;
+                if r.board_id != existing_job.board_id
                     || !terminal(&r.state)
                     || e.event_seq != 1
                     || e.event_id != format!("{}:terminal", a.attempt_id)
@@ -995,8 +1011,29 @@ async fn register(
     }
     Ok(Json(m.register(info).await?))
 }
-async fn claim(State(m): State<Arc<Manager>>, RawJson(v): RawJson) -> Result<Response, ApiError> {
-    match m.claim(decode("ClaimRequest", v)?).await? {
+fn check_worker_identity(
+    principal: &Option<Extension<Principal>>,
+    worker_id: &str,
+) -> Result<(), ApiError> {
+    if let Some(Extension(p)) = principal
+        && p.is_worker()
+        && p.sub != format!("worker:{worker_id}")
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "worker_id does not match the token".into(),
+        ));
+    }
+    Ok(())
+}
+async fn claim(
+    State(m): State<Arc<Manager>>,
+    principal: Option<Extension<Principal>>,
+    RawJson(v): RawJson,
+) -> Result<Response, ApiError> {
+    let req: ClaimRequest = decode("ClaimRequest", v)?;
+    check_worker_identity(&principal, &req.worker_id)?;
+    match m.claim(req).await? {
         Some(a) => Ok(Json(a).into_response()),
         None => Ok(StatusCode::NO_CONTENT.into_response()),
     }
@@ -1004,25 +1041,33 @@ async fn claim(State(m): State<Arc<Manager>>, RawJson(v): RawJson) -> Result<Res
 async fn ack(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
+    principal: Option<Extension<Principal>>,
     RawJson(v): RawJson,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(m.acknowledge(id, decode("Ack", v)?, false).await?))
+    let ack: Ack = decode("Ack", v)?;
+    check_worker_identity(&principal, &ack.worker_id)?;
+    Ok(Json(m.acknowledge(id, ack, false).await?))
 }
 async fn renew(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
+    principal: Option<Extension<Principal>>,
     RawJson(v): RawJson,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(m.acknowledge(id, decode("Ack", v)?, true).await?))
+    let ack: Ack = decode("Ack", v)?;
+    check_worker_identity(&principal, &ack.worker_id)?;
+    Ok(Json(m.acknowledge(id, ack, true).await?))
 }
 async fn events(
     State(m): State<Arc<Manager>>,
     Path(id): Path<String>,
+    principal: Option<Extension<Principal>>,
     RawJson(v): RawJson,
 ) -> Result<Json<Value>, ApiError> {
-    let mut outcome = m
-        .receive(id, decode("JobEvent", drop_invalid_hardware(v))?)
-        .await?;
+    let event: JobEvent = decode("JobEvent", drop_invalid_hardware(v))?;
+    check_worker_identity(&principal, &event.assignment.worker_id)?;
+    check_worker_identity(&principal, &event.record.worker_id)?;
+    let mut outcome = m.receive(id, event).await?;
     // 只有新落库的终态需要采集；重复事件（duplicate）不重复拉。
     // 采集要向 worker 发十几次 HTTP，**不能挡住事件回执**：worker 的 outbox
     // 靠 flush 成功才删，挡住就等于让 worker 反复重放终态事件。
@@ -1054,8 +1099,8 @@ fn drop_invalid_hardware(mut event: Value) -> Value {
         if let Err(error) = validate("HardwareMetrics", &hardware) {
             eprintln!(
                 "warn: {} dropped an invalid hardware block for job {}: {error}",
-                event["record"]["job_id"].as_str().unwrap_or("?"),
                 event["record"]["worker_id"].as_str().unwrap_or("?"),
+                event["record"]["job_id"].as_str().unwrap_or("?"),
             );
             event["record"][phase]["hardware"] = Value::Null;
         }
@@ -1136,7 +1181,7 @@ async fn list(
     Ok(Json(
         m.store
             .tx(move |s| {
-                let mut records: Vec<_> = s
+                let mut refs: Vec<&JobRecord> = s
                     .jobs
                     .values()
                     .filter(|j| {
@@ -1145,11 +1190,10 @@ async fn list(
                             .get(&j.job_id)
                             .is_some_and(|o| Some(o) == sub.as_ref())
                     })
-                    .cloned()
                     .collect();
-                records.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
-                records.truncate(100);
-                Ok(records)
+                refs.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
+                refs.truncate(100);
+                Ok(refs.into_iter().cloned().collect())
             })
             .await?,
     ))
@@ -1206,21 +1250,7 @@ pub(crate) async fn cancel(
     Path(id): Path<String>,
     principal: Option<Extension<Principal>>,
 ) -> Result<Json<JobRecord>, ApiError> {
-    if let Some(Extension(p)) = &principal
-        && !p.is_admin
-        && m.auth.config.mode == auth::AuthMode::Enforce
-    {
-        let owner = m
-            .store
-            .tx({
-                let id = id.clone();
-                move |s| Ok(s.owners.get(&id).cloned())
-            })
-            .await?;
-        if owner.as_deref() != Some(p.sub.as_str()) {
-            return Err(ApiError::missing());
-        }
-    }
+    guard_owner(&m, &id, principal.as_ref()).await?;
     let r = m
         .store
         .tx(move |s| {

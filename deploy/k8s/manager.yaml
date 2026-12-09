@@ -77,14 +77,14 @@ spec:
           readinessProbe:
             httpGet:
               host: 100.70.103.65
-              path: /cluster/workers
+              path: /healthz
               port: 18800
             initialDelaySeconds: 2
             periodSeconds: 10
           livenessProbe:
             httpGet:
               host: 100.70.103.65
-              path: /cluster/workers
+              path: /healthz
               port: 18800
             initialDelaySeconds: 10
             periodSeconds: 30

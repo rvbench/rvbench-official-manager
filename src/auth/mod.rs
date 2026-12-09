@@ -260,7 +260,31 @@ impl RateLimiter {
         }
     }
     pub fn check(&self, key: &str, now: f64) -> bool {
+        const MAX_SLOTS: usize = 10_000;
         let mut slots = self.slots.lock().unwrap();
+        if slots.len() >= MAX_SLOTS && !slots.contains_key(key) {
+            let full_window = if self.refill_per_sec > 0.0 {
+                self.capacity / self.refill_per_sec
+            } else {
+                3600.0
+            };
+            slots.retain(|_, &mut (toks, last)| {
+                let refilled =
+                    (toks + (now - last).max(0.0) * self.refill_per_sec).min(self.capacity);
+                refilled < self.capacity && (now - last) < full_window.max(60.0)
+            });
+            if slots.len() >= MAX_SLOTS {
+                // Evict oldest half under synthetic key-flood attack so memory stays bounded.
+                let mut entries: Vec<(String, f64)> = slots
+                    .iter()
+                    .map(|(k, &(_, last))| (k.clone(), last))
+                    .collect();
+                entries.sort_by(|a, b| a.1.total_cmp(&b.1));
+                for (old_key, _) in entries.into_iter().take(slots.len() / 2) {
+                    slots.remove(&old_key);
+                }
+            }
+        }
         let (tokens, last) = slots.get(key).copied().unwrap_or((self.capacity, now));
         let tokens = (tokens + (now - last).max(0.0) * self.refill_per_sec).min(self.capacity);
         if tokens < 1.0 {
@@ -551,7 +575,13 @@ pub fn iso(secs: f64) -> String {
 pub fn safe_redirect(r: Option<&str>) -> Result<String, AuthError> {
     match r {
         None => Ok("/ui".into()),
-        Some(p) if p.len() <= 512 && p.starts_with('/') && !p[1..].starts_with('/') => {
+        Some(p)
+            if p.len() <= 512
+                && p.starts_with('/')
+                && !p[1..].starts_with('/')
+                && !p[1..].starts_with('\\')
+                && !p.bytes().any(|b| b < 0x20 || b == 0x7f) =>
+        {
             Ok(p.to_string())
         }
         _ => Err(AuthError::redirect_not_allowed()),

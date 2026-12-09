@@ -78,7 +78,7 @@ pub async fn job_result(
     let stored = m
         .feedback
         .result(&id, q.attempt_id.as_deref())
-        .map_err(|error| ApiError::bad(format!("feedback store: {error}")))?;
+        .map_err(|error| ApiError::from(anyhow::anyhow!("feedback store: {error}")))?;
     if let Some(value) = stored {
         return Ok(Json(value));
     }
@@ -100,7 +100,7 @@ pub async fn job_attempts(
     let mut attempts = m
         .feedback
         .attempts(&id)
-        .map_err(|error| ApiError::bad(format!("feedback store: {error}")))?;
+        .map_err(|error| ApiError::from(anyhow::anyhow!("feedback store: {error}")))?;
     if attempts.is_empty() {
         // 迁移期：把当前记录投影成一条，保证端点可用。
         let record = m.record_for(&id).await?;
@@ -139,15 +139,11 @@ pub async fn job_report(
     // 不是查询参数。`?redacted=false` 只能让 admin 拿到公开作业的完整报告，
     // 永远不能让任何人绕过隐藏用例保护。
     let record = m.record_for(&id).await?;
-    let is_admin = principal
-        .as_ref()
-        .is_some_and(|axum::Extension(p)| p.is_admin);
-    let redacted =
-        feedback_store::is_hidden_record(&record) || (q.redacted.unwrap_or(false) && !is_admin);
+    let redacted = feedback_store::is_hidden_record(&record) || q.redacted.unwrap_or(false);
     let stored = m
         .feedback
         .report(&id, redacted)
-        .map_err(|error| ApiError::bad(format!("feedback store: {error}")))?;
+        .map_err(|error| ApiError::from(anyhow::anyhow!("feedback store: {error}")))?;
     match stored {
         Some(value) => Ok(Json(value)),
         None => {
@@ -191,7 +187,8 @@ pub async fn job_logs(
             "stream must be one of stdout|stderr|combined",
         ));
     }
-    let limit = q.limit.clamp(1, 256 * 1024);
+    // 最小 4 字节：保证至少能容纳任意一个完整 UTF-8 标量值，避免多字节日志分页时 next_offset 原地停滞。
+    let limit = q.limit.clamp(4, 256 * 1024);
     let stored = m
         .feedback
         .logs(
@@ -201,7 +198,7 @@ pub async fn job_logs(
             q.offset,
             limit,
         )
-        .map_err(|error| ApiError::bad(format!("feedback store: {error}")))?;
+        .map_err(|error| ApiError::from(anyhow::anyhow!("feedback store: {error}")))?;
     stored.map(Json).ok_or_else(ApiError::missing)
 }
 
@@ -285,7 +282,8 @@ pub async fn job_replay(
         }
         _ => unreachable!("mode validated above"),
     }
-    let submitted = m.submit_replay(request).await?;
+    let principal_ref = principal.as_ref().map(|axum::Extension(p)| p);
+    let submitted = m.submit_replay(request, principal_ref).await?;
     Ok(Json(json!({
         "job_id": submitted.job_id,
         "state": submitted.state,
@@ -442,29 +440,7 @@ fn projection_for(
 
 /// 从 `result` 原文回填口径字段；缺失一律保持 `None`，不造值。
 fn apply_stored_context(feedback: &mut feedback_store::AttemptFeedback) {
-    let fingerprint = feedback.result.get("environment_fingerprint");
-    feedback.hw_spec = fingerprint
-        .and_then(|fp| fp.get("hw_spec"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(feedback.hw_spec.take());
-    feedback.hw_privilege = fingerprint
-        .and_then(|fp| fp.get("hw_privilege"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(feedback.hw_privilege.take());
-    feedback.hw_roi_gated = fingerprint
-        .and_then(|fp| fp.get("hw_roi_gated"))
-        .and_then(Value::as_bool)
-        .or(feedback.hw_roi_gated);
-    feedback.primary_cluster = feedback
-        .result
-        .get("metrics")
-        .and_then(|metrics| metrics.get("hw_summary"))
-        .and_then(|summary| summary.get("primary_cluster"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or(feedback.primary_cluster.take());
+    crate::feedback_ingest::apply_result_metrics(feedback);
 }
 
 #[derive(Deserialize)]

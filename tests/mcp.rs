@@ -105,10 +105,16 @@ async fn tools_list_covers_all_nine() {
         "results",
         "describe",
         "explain",
+        "job_report",
+        "job_result",
+        "job_logs",
+        "job_replay",
+        "compare",
+        "leaderboard",
     ] {
         assert!(names.contains(&expected), "缺少工具 {expected}");
     }
-    assert_eq!(names.len(), 9);
+    assert_eq!(names.len(), 15);
 }
 
 #[tokio::test]

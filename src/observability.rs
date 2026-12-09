@@ -238,11 +238,20 @@ fn rank_and_emit(
     }
     let mut group = template.clone();
     if rewrite_group {
-        group["group_id"] = json!(version_group_id(
-            workload,
-            &bucket.stamp.id,
-            bucket.stamp.version.as_deref()
-        ));
+        let base_id = version_group_id(workload, &bucket.stamp.id, bucket.stamp.version.as_deref());
+        let group_id = match &bucket.context {
+            Some(ctx) => format!(
+                "{base_id}::hw:{}:{}:{}:{}",
+                ctx.cluster.as_deref().unwrap_or("-"),
+                ctx.hw_spec.as_deref().unwrap_or("-"),
+                ctx.hw_privilege.as_deref().unwrap_or("-"),
+                ctx.hw_roi_gated
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            None => base_id,
+        };
+        group["group_id"] = json!(group_id);
     }
     group["runtime"] = stamp_value(Some(&bucket.stamp));
     if let Some(context) = &bucket.context {

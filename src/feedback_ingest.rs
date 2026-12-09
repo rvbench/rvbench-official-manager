@@ -117,28 +117,24 @@ pub async fn backfill_once(m: &Arc<Manager>) -> usize {
     let candidates: Vec<JobRecord> = m
         .store
         .tx(|s| {
-            let mut records: Vec<JobRecord> = s
+            let mut refs: Vec<&JobRecord> = s
                 .jobs
                 .values()
-                .filter(|job| terminal(&job.state))
-                .cloned()
+                .filter(|job| {
+                    terminal(&job.state) && job.state != rvbench_protocol::JobState::Canceled
+                })
                 .collect();
-            records.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
-            records.truncate(LIMIT);
-            Ok(records)
+            refs.sort_by(|a, b| b.submitted_at.cmp(&a.submitted_at));
+            refs.truncate(LIMIT);
+            Ok(refs.into_iter().cloned().collect())
         })
         .await
         .unwrap_or_default();
 
     let mut filled = 0;
     for record in candidates {
-        // 已经有 L2 的不重复拉（`record` 对 L2 是幂等的，但省掉一次网络往返）。
-        let has_report = m
-            .feedback
-            .report(&record.job_id, false)
-            .ok()
-            .flatten()
-            .is_some();
+        // 已经有 L2 的不重复拉（轻量 EXISTS 查询，不反序列化整份 report JSON）。
+        let has_report = m.feedback.has_report(&record.job_id).unwrap_or(false);
         if has_report {
             continue;
         }
@@ -207,9 +203,15 @@ async fn fetch_log(
 ///
 /// 只回填**口径与索引**字段，不覆盖 Manager 从 `JobRecord` 算出的判定：
 /// `leaderboard_eligible` 与 `state` 的权威源仍是 Manager 的调度记录。
-fn apply_result_metrics(feedback: &mut AttemptFeedback) {
+pub(crate) fn apply_result_metrics(feedback: &mut AttemptFeedback) {
     let result = &feedback.result;
     let fingerprint = result.get("environment_fingerprint");
+    feedback.runtime_version = fingerprint
+        .and_then(|fp| fp.get("runtime"))
+        .and_then(|rt| rt.get("version"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(feedback.runtime_version.take());
     feedback.hw_spec = fingerprint
         .and_then(|fp| fp.get("hw_spec"))
         .and_then(Value::as_str)

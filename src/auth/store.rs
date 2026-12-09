@@ -84,15 +84,16 @@ impl AuthDb {
     pub fn cleanup_sync(&self, now: f64) -> usize {
         self.connection
             .lock()
-            .map(|c| {
-                c.execute(
-                    "DELETE FROM login_states WHERE expires_at < ?1",
-                    params![now - 3600.0],
-                )
-                .unwrap_or(0)
-            })
+            .map(|c| cleanup_expired_states(&c, now).unwrap_or(0))
             .unwrap_or(0)
     }
+}
+
+pub fn cleanup_expired_states(c: &Connection, now: f64) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM login_states WHERE expires_at < ?1",
+        params![now - 3600.0],
+    )
 }
 
 /// Versioned migrations over `PRAGMA user_version`. Each step is idempotent and a
@@ -323,6 +324,23 @@ pub fn list_sessions(c: &Connection, sub: &str) -> Result<Vec<SessionRow>, AuthE
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
+pub fn list_token_sessions(c: &Connection, sub: &str) -> Result<Vec<SessionRow>, AuthError> {
+    let mut stmt = c.prepare(
+        "SELECT * FROM sessions WHERE sub=?1 AND kind IN ('cli', 'token') ORDER BY created_at DESC LIMIT 200",
+    )?;
+    let rows = stmt
+        .query_map(params![sub], session_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+pub fn count_live_sessions(c: &Connection, sub: &str) -> Result<u64, AuthError> {
+    let count: i64 = c.query_row(
+        "SELECT COUNT(*) FROM sessions WHERE sub=?1 AND revoked_at IS NULL",
+        params![sub],
+        |r| r.get(0),
+    )?;
+    Ok(count.max(0) as u64)
+}
 /// Names a session/token for the credential list (M2). Kept separate from
 /// `insert_session` so its signature and existing call sites stay untouched.
 pub fn set_session_label(c: &Connection, sha: &str, label: Option<&str>) -> Result<(), AuthError> {
@@ -436,7 +454,9 @@ pub fn revoke_roles(c: &Connection, sub: &str, roles: &[&str], now: f64) -> Resu
 /// must also see grants the config list cannot provide.
 pub fn admin_grant_subs(c: &Connection) -> Result<Vec<String>, AuthError> {
     let mut stmt = c.prepare(
-        "SELECT DISTINCT sub FROM role_grants WHERE role='admin' AND revoked_at IS NULL",
+        "SELECT DISTINCT rg.sub FROM role_grants rg
+         LEFT JOIN principals p ON p.sub = rg.sub
+         WHERE rg.role='admin' AND rg.revoked_at IS NULL AND p.deleted_at IS NULL",
     )?;
     let subs = stmt
         .query_map([], |r| r.get::<_, String>(0))?
@@ -468,6 +488,7 @@ pub fn list_users(
     c: &Connection,
     q: Option<&str>,
     role: Option<&str>,
+    config_admins: &[String],
     limit: u32,
     offset: u32,
 ) -> Result<(Vec<UserRow>, bool), AuthError> {
@@ -486,15 +507,34 @@ pub fn list_users(
         args.push(Box::new(pattern));
     }
     match role {
-        Some("admin") => sql.push_str(
-            " AND EXISTS(SELECT 1 FROM role_grants rg
-               WHERE rg.sub=principals.sub AND rg.role='admin' AND rg.revoked_at IS NULL)",
-        ),
+        Some("admin") => {
+            if config_admins.is_empty() {
+                sql.push_str(
+                    " AND EXISTS(SELECT 1 FROM role_grants rg
+                       WHERE rg.sub=principals.sub AND rg.role='admin' AND rg.revoked_at IS NULL)",
+                );
+            } else {
+                let mut placeholders = Vec::with_capacity(config_admins.len());
+                for sub in config_admins {
+                    args.push(Box::new(sub.clone()));
+                    placeholders.push(format!("?{}", args.len()));
+                }
+                sql.push_str(&format!(
+                    " AND (principals.sub IN ({}) OR EXISTS(SELECT 1 FROM role_grants rg
+                       WHERE rg.sub=principals.sub AND rg.role='admin' AND rg.revoked_at IS NULL))",
+                    placeholders.join(",")
+                ));
+            }
+        }
         Some("early_access") => sql.push_str(
             " AND (EXISTS(SELECT 1 FROM role_grants rg
                  WHERE rg.sub=principals.sub AND rg.role='early_access' AND rg.revoked_at IS NULL)
                OR EXISTS(SELECT 1 FROM role_cache rc
                  WHERE rc.sub=principals.sub AND rc.is_early_access=1))",
+        ),
+        Some("viewer") => sql.push_str(
+            " AND EXISTS(SELECT 1 FROM role_grants rg
+               WHERE rg.sub=principals.sub AND rg.role='viewer' AND rg.revoked_at IS NULL)",
         ),
         _ => {}
     }
@@ -993,7 +1033,10 @@ mod tests {
         fn logins(rows: &[UserRow]) -> Vec<&str> {
             rows.iter().map(|u| u.login.as_str()).collect()
         }
-        let all = d.call(|c| list_users(c, None, None, 10, 0)).await.unwrap();
+        let all = d
+            .call(|c| list_users(c, None, None, &[], 10, 0))
+            .await
+            .unwrap();
         assert_eq!(
             logins(&all.0),
             ["dave", "carol", "bob", "alice"],
@@ -1005,7 +1048,7 @@ mod tests {
         // q matches login or name; LIKE wildcards in the input stay literal.
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, Some("li"), None, 10, 0))
+                &d.call(|c| list_users(c, Some("li"), None, &[], 10, 0))
                     .await
                     .unwrap()
                     .0
@@ -1014,7 +1057,7 @@ mod tests {
         );
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, Some("Zeta"), None, 10, 0))
+                &d.call(|c| list_users(c, Some("Zeta"), None, &[], 10, 0))
                     .await
                     .unwrap()
                     .0
@@ -1023,7 +1066,7 @@ mod tests {
         );
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, Some("%"), None, 10, 0))
+                &d.call(|c| list_users(c, Some("%"), None, &[], 10, 0))
                     .await
                     .unwrap()
                     .0
@@ -1031,16 +1074,16 @@ mod tests {
             ["carol"]
         );
         assert!(
-            d.call(|c| list_users(c, Some("zzz"), None, 10, 0))
+            d.call(|c| list_users(c, Some("zzz"), None, &[], 10, 0))
                 .await
                 .unwrap()
                 .0
                 .is_empty()
         );
-        // role filter: DB grants, plus role_cache for early_access.
+        // role filter: DB grants + config.admins for admin, role_cache for early_access, viewer grant.
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, None, Some("admin"), 10, 0))
+                &d.call(|c| list_users(c, None, Some("admin"), &[], 10, 0))
                     .await
                     .unwrap()
                     .0
@@ -1049,16 +1092,32 @@ mod tests {
         );
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, None, Some("early_access"), 10, 0))
+                &d.call(|c| list_users(c, None, Some("admin"), &["github:4".into()], 10, 0))
+                    .await
+                    .unwrap()
+                    .0
+            ),
+            ["dave", "alice"]
+        );
+        assert_eq!(
+            logins(
+                &d.call(|c| list_users(c, None, Some("early_access"), &[], 10, 0))
                     .await
                     .unwrap()
                     .0
             ),
             ["carol", "bob"]
         );
+        assert!(
+            d.call(|c| list_users(c, None, Some("viewer"), &[], 10, 0))
+                .await
+                .unwrap()
+                .0
+                .is_empty()
+        );
         assert_eq!(
             logins(
-                &d.call(|c| list_users(c, None, Some("worker"), 10, 0))
+                &d.call(|c| list_users(c, None, Some("worker"), &[], 10, 0))
                     .await
                     .unwrap()
                     .0
@@ -1067,13 +1126,22 @@ mod tests {
             4
         );
         // limit+1 probing: page 1 knows a page 2 exists, last page says no.
-        let page1 = d.call(|c| list_users(c, None, None, 2, 0)).await.unwrap();
+        let page1 = d
+            .call(|c| list_users(c, None, None, &[], 2, 0))
+            .await
+            .unwrap();
         assert_eq!(logins(&page1.0), ["dave", "carol"]);
         assert!(page1.1);
-        let page2 = d.call(|c| list_users(c, None, None, 2, 2)).await.unwrap();
+        let page2 = d
+            .call(|c| list_users(c, None, None, &[], 2, 2))
+            .await
+            .unwrap();
         assert_eq!(logins(&page2.0), ["bob", "alice"]);
         assert!(!page2.1);
-        let past = d.call(|c| list_users(c, None, None, 2, 4)).await.unwrap();
+        let past = d
+            .call(|c| list_users(c, None, None, &[], 2, 4))
+            .await
+            .unwrap();
         assert!(past.0.is_empty() && !past.1);
     }
 

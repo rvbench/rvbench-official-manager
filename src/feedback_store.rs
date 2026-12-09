@@ -180,7 +180,7 @@ impl FeedbackStore {
         })
     }
 
-    /// 启动自检：确认六张表都在，且 L1 账本没有被误加级联删除。
+    /// 启动自检：确认五张核心表均已建立。
     ///
     /// 缺表直接报错而不是"用到再说"：反馈端点在缺表时会退化成 404，
     /// 看起来像"这个作业没有报告"，实际是库没建起来。
@@ -236,8 +236,9 @@ impl FeedbackStore {
     /// **L1 不可覆盖**：`job_attempts` 用 `INSERT OR IGNORE`，
     /// 二次上报只补 L2/L3（report / logs 可裁剪重建），不改已落盘的存证。
     pub fn record(&self, feedback: &AttemptFeedback) -> rusqlite::Result<()> {
-        let connection = self.connection.lock().expect("feedback store poisoned");
-        connection.execute(
+        let mut connection = self.connection.lock().expect("feedback store poisoned");
+        let tx = connection.transaction()?;
+        tx.execute(
             "INSERT OR IGNORE INTO job_attempts (
                 attempt_id, job_id, attempt_seq, worker_id, board_id, instance_id,
                 runtime_id, runtime_version, context_id, state, formal,
@@ -273,7 +274,7 @@ impl FeedbackStore {
             ],
         )?;
         if let Some(report) = &feedback.report {
-            connection.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO job_reports (attempt_id, job_id, report_json, created_at)
                  VALUES (?1,?2,?3,?4)",
                 rusqlite::params![
@@ -286,7 +287,7 @@ impl FeedbackStore {
         }
         for (stage, stream, content) in &feedback.logs {
             let (body, truncated) = truncate(content, STAGE_LOG_CAP);
-            connection.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO job_stage_logs
                  (attempt_id, stage, stream, size_bytes, truncated, content)
                  VALUES (?1,?2,?3,?4,?5,?6)",
@@ -301,7 +302,7 @@ impl FeedbackStore {
             )?;
         }
         if let (Some(sha), Some(source)) = (&feedback.source_sha256, &feedback.source) {
-            connection.execute(
+            tx.execute(
                 "INSERT OR IGNORE INTO sources (sha256, source_kind, size_bytes, content, created_at)
                  VALUES (?1,?2,?3,?4,?5)",
                 rusqlite::params![
@@ -313,7 +314,19 @@ impl FeedbackStore {
                 ],
             )?;
         }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// 轻量判断某作业是否已有 L2 报告（避免反序列化整份 JSON）。
+    pub fn has_report(&self, job_id: &str) -> rusqlite::Result<bool> {
+        let connection = self.connection.lock().expect("feedback store poisoned");
+        let exists: i64 = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job_reports WHERE job_id=?1 LIMIT 1)",
+            rusqlite::params![job_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
     }
 
     /// 读某作业最新 attempt 的 L1（`?attempt_id=` 可查历史）。
@@ -442,14 +455,9 @@ impl FeedbackStore {
             .as_ref()
             .map(|phase| phase.details.additional_properties.clone())
             .unwrap_or_default();
-        let runtime_ref = record.request.runtime.as_ref().map(|r| r.to_string());
-        let (runtime_id, runtime_version) = match runtime_ref.as_deref() {
-            Some(reference) => match reference.split_once('@') {
-                Some((id, version)) => (id.to_string(), Some(version.to_string())),
-                None => (reference.to_string(), None),
-            },
-            None => ("unknown".to_string(), None),
-        };
+        let stamp = crate::runtimes::stamp(record);
+        let runtime_id = stamp.id;
+        let runtime_version = stamp.version;
         let hardware = record
             .evaluation
             .as_ref()
@@ -485,9 +493,8 @@ impl FeedbackStore {
             .and_then(Value::as_array)
             .filter(|samples| !samples.is_empty())
             .and_then(|samples| {
-                let mut values: Vec<f64> = samples.iter().filter_map(Value::as_f64).collect();
-                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                values.get(values.len() / 2).copied()
+                let values: Vec<f64> = samples.iter().filter_map(Value::as_f64).collect();
+                rvbench_protocol::console::median(values)
             });
         AttemptFeedback {
             job_id: record.job_id.clone(),
@@ -503,8 +510,12 @@ impl FeedbackStore {
             runtime_version,
             context_id: hardware.and_then(|hw| hw.scope.cluster.clone()),
             state: state_text(&record.state),
-            formal: true,
-            leaderboard_eligible: record.state == JobState::Done && correct != Some(false),
+            formal: crate::runtimes::job_status(record).is_formal(),
+            leaderboard_eligible: record.state == JobState::Done
+                && record.request.kind == rvbench_protocol::JobKind::Performance
+                && correct != Some(false)
+                && crate::runtimes::job_status(record).is_formal()
+                && !hardware.is_some_and(|hw| hw.unstable),
             median_ms: median,
             speedup: match (median, reference) {
                 (Some(median), Some(reference)) if median > 0.0 => Some(reference / median),
@@ -580,11 +591,15 @@ pub fn redact_report(report: &Value) -> Value {
         if let Some(correctness) = object.get_mut("correctness").and_then(Value::as_object_mut) {
             correctness.insert("worst_samples".to_string(), json!([]));
             correctness.insert("total_elements".to_string(), Value::Null);
+            correctness.insert("mismatch_count".to_string(), Value::Null);
+            correctness.insert("nan_count".to_string(), Value::Null);
+            correctness.insert("inf_count".to_string(), Value::Null);
         }
         if let Some(performance) = object.get_mut("performance").and_then(Value::as_object_mut) {
             performance.insert("candidate_ms".to_string(), Value::Null);
             performance.insert("reference_ms".to_string(), Value::Null);
             performance.insert("speedup".to_string(), Value::Null);
+            performance.insert("runtime_breakdown_ms".to_string(), Value::Null);
         }
         if let Some(logs) = object.get_mut("available_logs") {
             *logs = json!([]);
