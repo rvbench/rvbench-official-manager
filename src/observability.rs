@@ -1214,7 +1214,7 @@ mod tests {
                 job(
                     "a",
                     hardware(0.707, "A100", Some(0.01)),
-                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":false}),
+                    json!({"hw_spec":"hw/2","hw_privilege":"user","hw_roi_gated":false}),
                 ),
             ),
             (
@@ -1222,7 +1222,7 @@ mod tests {
                 job(
                     "b",
                     hardware(0.105, "A100", Some(0.01)),
-                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":true}),
+                    json!({"hw_spec":"hw/2","hw_privilege":"user","hw_roi_gated":true}),
                 ),
             ),
             (
@@ -1230,7 +1230,7 @@ mod tests {
                 job(
                     "c",
                     hardware(0.500, "A100", Some(0.01)),
-                    json!({"hw_spec":"hw/1.5","hw_privilege":"root","hw_roi_gated":false}),
+                    json!({"hw_spec":"hw/2","hw_privilege":"root","hw_roi_gated":false}),
                 ),
             ),
             (
@@ -1238,7 +1238,7 @@ mod tests {
                 job(
                     "d",
                     hardware(0.650, "A100", Some(0.01)),
-                    json!({"hw_spec":"hw/1.5","hw_privilege":"user","hw_roi_gated":false}),
+                    json!({"hw_spec":"hw/2","hw_privilege":"user","hw_roi_gated":false}),
                 ),
             ),
         ]);
@@ -1263,7 +1263,7 @@ mod tests {
         for group in groups {
             let context = &group["hw_context"];
             assert!(context["cluster"] == json!("A100"), "{context}");
-            assert!(context["hw_spec"] == json!("hw/1.5"), "{context}");
+            assert!(context["hw_spec"] == json!("hw/2"), "{context}");
         }
         // a 与 d 口径相同、同在一桶，按 IPC 降序：a(0.707) → d(0.650)。
         let ungated = groups
@@ -1320,7 +1320,7 @@ mod tests {
                 status: PhaseStatus::Passed,
                 details: serde_json::from_value(json!({
                     "correct": true,
-                    "hw_spec": "hw/1.5", "hw_privilege": "user", "hw_roi_gated": false
+                    "hw_spec": "hw/2", "hw_privilege": "user", "hw_roi_gated": false
                 }))
                 .unwrap(),
                 artifacts: Vec::new(),

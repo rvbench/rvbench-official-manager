@@ -269,7 +269,7 @@ mod tests {
             speedup: None,
             result: json!({
                 "environment_fingerprint": {
-                    "hw_spec": "hw/1.5",
+                    "hw_spec": "hw/2",
                     "hw_privilege": "user",
                     "hw_roi_gated": true
                 },
@@ -282,7 +282,7 @@ mod tests {
             ..Default::default()
         };
         apply_result_metrics(&mut feedback);
-        assert_eq!(feedback.hw_spec.as_deref(), Some("hw/1.5"));
+        assert_eq!(feedback.hw_spec.as_deref(), Some("hw/2"));
         assert_eq!(feedback.hw_privilege.as_deref(), Some("user"));
         assert_eq!(feedback.hw_roi_gated, Some(true));
         assert_eq!(feedback.primary_cluster.as_deref(), Some("A100"));
@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn missing_context_stays_none_and_never_invents_a_value() {
         let mut feedback = AttemptFeedback {
-            hw_spec: Some("hw/1.5".to_string()),
+            hw_spec: Some("hw/2".to_string()),
             hw_roi_gated: Some(false),
             median_ms: Some(1.0),
             result: json!({
@@ -307,7 +307,7 @@ mod tests {
         apply_result_metrics(&mut feedback);
         assert_eq!(
             feedback.hw_spec.as_deref(),
-            Some("hw/1.5"),
+            Some("hw/2"),
             "L1 的 null 不得抹掉 Manager 已算出的口径"
         );
         assert_eq!(feedback.hw_roi_gated, Some(false));

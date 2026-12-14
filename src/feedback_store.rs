@@ -692,7 +692,7 @@ mod tests {
             primary_ipc: Some(0.7),
             primary_l1d_miss_rate: Some(0.03),
             hw_stability: Some("stable".to_string()),
-            hw_spec: Some("hw/1.5".to_string()),
+            hw_spec: Some("hw/2".to_string()),
             hw_privilege: Some("user".to_string()),
             hw_roi_gated: Some(false),
             result: json!({"schema_version": "rvbench-result/1.0", "job_id": "job-1"}),

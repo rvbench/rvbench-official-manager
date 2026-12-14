@@ -572,8 +572,8 @@ mod tests {
     /// 口径完全一致才可比。
     #[test]
     fn identical_context_is_comparable() {
-        let (base, base_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(true));
-        let (target, target_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(true));
+        let (base, base_fb) = projection("K3-1", Some("hw/2"), Some("user"), Some(true));
+        let (target, target_fb) = projection("K3-1", Some("hw/2"), Some("user"), Some(true));
         assert_eq!(
             context_differences(&base, &base_fb, &target, &target_fb),
             Vec::<String>::new()
@@ -584,8 +584,8 @@ mod tests {
     /// 把它们放在一起比出来的"提升"是假的。
     #[test]
     fn roi_gating_mismatch_is_not_comparable() {
-        let (base, base_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(false));
-        let (target, target_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(true));
+        let (base, base_fb) = projection("K3-1", Some("hw/2"), Some("user"), Some(false));
+        let (target, target_fb) = projection("K3-1", Some("hw/2"), Some("user"), Some(true));
         let differences = context_differences(&base, &base_fb, &target, &target_fb);
         assert!(
             differences
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn spec_and_privilege_mismatch_are_not_comparable() {
-        let (base, base_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(true));
+        let (base, base_fb) = projection("K3-1", Some("hw/1"), Some("user"), Some(true));
         let (target, target_fb) = projection("K3-1", Some("hw/2"), Some("root"), Some(true));
         let differences = context_differences(&base, &base_fb, &target, &target_fb);
         assert!(
@@ -633,8 +633,8 @@ mod tests {
 
     #[test]
     fn different_boards_are_not_comparable() {
-        let (base, base_fb) = projection("K3-1", Some("hw/1.5"), Some("user"), Some(true));
-        let (target, target_fb) = projection("K3-2", Some("hw/1.5"), Some("user"), Some(true));
+        let (base, base_fb) = projection("K3-1", Some("hw/2"), Some("user"), Some(true));
+        let (target, target_fb) = projection("K3-2", Some("hw/2"), Some("user"), Some(true));
         let differences = context_differences(&base, &base_fb, &target, &target_fb);
         assert!(
             differences.iter().any(|d| d.starts_with("board_diff")),
