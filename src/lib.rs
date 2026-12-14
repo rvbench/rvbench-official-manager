@@ -931,7 +931,11 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route(
             "/healthz",
             get(|| async {
-                Json(json!({"ok":true,"service":"rvbench-manager","protocol_version":"1.0.0"}))
+                Json(json!({
+                    "ok": true,
+                    "service": "rvbench-manager",
+                    "protocol_version": rvbench_protocol::protocol_version()
+                }))
             }),
         )
         .route("/cluster/workers", get(workers))

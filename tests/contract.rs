@@ -293,3 +293,35 @@ async fn unauthenticated_http_validates_contract_and_role_matching() {
     assert!(m.claim(claim).await.unwrap().is_none());
     task.abort();
 }
+
+#[tokio::test]
+async fn healthz_reports_contract_protocol_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let m = Manager::open(Config {
+        victoriametrics: None,
+        auth: None,
+        worker_tokens: Vec::new(),
+        listen: "127.0.0.1:0".into(),
+        data_dir: temp.path().into(),
+    })
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(axum::serve(listener, rvbench_manager::router(m)).into_future());
+    let resp = reqwest::Client::new()
+        .get(format!("{base}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["service"], "rvbench-manager");
+    assert_eq!(
+        body["protocol_version"],
+        rvbench_protocol::protocol_version()
+    );
+    assert_eq!(body["protocol_version"], "1.5.0");
+    task.abort();
+}
