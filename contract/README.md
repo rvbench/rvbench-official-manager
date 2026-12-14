@@ -2,7 +2,7 @@
 
 状态：2026-10-17 用户已批准实施。本目录先于产品 Cargo.toml 和 src 建立。
 
-- HTTP 权威 `openapi.yaml`；共享 wire 引用主仓正本 `contracts/openapi.json`（`$ref` 走 raw URL 指向 `rvbench/rvbench` 的 `main`，跨仓不复刻副本）。
+- HTTP 权威 `openapi.yaml`；共享 wire 引用唯一正本 `rvbench-worker-core/crates/worker-contract/openapi.json`（`$ref` 走 raw URL 指向 `rvbench/rvbench-worker-core` 的 `main`，跨仓不复刻副本）。
 - 状态机 `state-machine.md`；跨端约束见协议仓 `invariants.md`。
 - compiler / evaluator 边界见 worker 仓 `contract/backend.md`。
 - 正反例和 codegen 见协议仓，实现与部署说明见主仓 `docs/manager-worker.md`。

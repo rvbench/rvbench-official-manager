@@ -3,7 +3,7 @@
   "info": {
     "title": "rvbench-manager",
     "version": "1.8.0",
-    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md. v1.7 (identity v2, W70+W71) opens backend identity (k1/k3 stay historical, new chips use <vendor>-<chip>) and moves the display axis to wire runtime ids (llvm / triton): /console/capabilities columns are the llvm/triton display seed plus every runtime id a worker declared in runtimes[] (or its environment.runtimes mirror), unknown ids keep the verbatim value and carry known/label markers; /console/facilities rows carry known/label; /results rows carry the additive runtime stamp ({id, version}, unattributed when unresolvable) and /console/bootstrap recent rows show the runtime id (an em dash when the stored data predates runtime attribution); the deprecated implementation axis is deleted with no aliases and no dual read. v1.8 (R08, wire 1.4.0 / W71 C4) makes the leaderboard comparable across runtime versions: both /leaderboard groupings bucket by the exact observed runtime implementation version (evaluation.json.runtime_version, i.e. program.json.runtime.version) instead of major.minor, so different implementations never share a ranking; /results rows carry the same observed version in the additive runtime stamp. Speedup is taken from evaluation.details.reference_samples_ms (reference median / samples median), median_ms is always derived from samples_ms, and both degrade to absent fields when old data lacks them. Runtime status is bucketed: stable rows plus legacy rows without a status (labelled unknown) are ranked, while dev / not-ready / qemu results never enter the formal board (qemu is forced to dev). GET /runtimes exposes toolchain.status (status/statuses/defaults) and records ambiguous duplicate declarations (duplicate-runtime-id / multiple-defaults) with a fixed dedupe rule and an observable reason instead of silently keeping the first declaration. All v1.8 changes are additive to the wire contract; legacy records keep their old shape and stay visible."
+    "description": "Auth (/auth/*) and worker management (/workers, /claims, worker claim) added in v1.2-1.3: GitHub OAuth2 login, role-derived permissions, per-worker rvbw_ credentials with ownership-based scheduling. v1.4 adds the account center: profile fields on /auth/me (email/avatar/created_at/is_first_login), personal access tokens (/auth/tokens), account deletion as tombstone (DELETE /auth/me), and the admin user/role console (/auth/users). v1.5 adds the console aggregate surface: GET /console/bootstrap (ETag/304, ~2s partial server cache), /console/facilities (k3/k1 aggregate), /console/capabilities (runtime x backend matrix with worker_auth token|open), /console/features (12-row catalog), admin-only /console/instance, the read-only viewer role, and the dual-written /workers owner shape (owner.login deprecated in favor of owner.display/owner.deleted). See docs/specs/2026-10-24-用户身份与权限-设计与架构.md, docs/plans/2026-10-24-worker认证与权限-前后端实现计划.md, docs/plans/2026-10-27-登录与个人中心-后端执行计划.md and docs/plans/2026-10-27-console-整体升级-后端配套计划.md. v1.6 adds the runtime directory: GET /runtimes and GET /runtimes/{id} aggregate the runtimes[] every worker declared (legacy workers without a declaration stay out), /results rows carry an additive runtime stamp ({id, version}), and /leaderboard accepts group_by=runtime. See docs/specs/2026-11-02-runtime边界-设计与接口.md. v1.7 (identity v2, W70+W71) opens backend identity (k1/k3 stay historical, new chips use <vendor>-<chip>) and moves the display axis to wire runtime ids (llvm / triton): /console/capabilities columns are the llvm/triton display seed plus every runtime id a worker declared in runtimes[] (or its environment.runtimes mirror), unknown ids keep the verbatim value and carry known/label markers; /console/facilities rows carry known/label; /results rows carry the additive runtime stamp ({id, version}, unattributed when unresolvable) and /console/bootstrap recent rows show the runtime id (an em dash when the stored data predates runtime attribution); the deprecated implementation axis is deleted with no aliases and no dual read. v1.8 (R08, wire 1.4.0 / W71 C4) makes the leaderboard comparable across runtime versions: both /leaderboard groupings bucket by the exact observed runtime implementation version (evaluation.json.runtime_version, i.e. program.json.runtime.version) instead of major.minor, so different implementations never share a ranking; /results rows carry the same observed version in the additive runtime stamp. Speedup is taken from evaluation.details.reference_samples_ms (reference median / samples median), median_ms is always derived from samples_ms, and both degrade to absent fields when old data lacks them. Runtime status is bucketed: stable rows plus legacy rows without a status (labelled unknown) are ranked, while dev / not-ready / qemu results never enter the formal board (qemu is forced to dev). GET /runtimes exposes toolchain.status (status/statuses/defaults) and records ambiguous duplicate declarations (duplicate-runtime-id / multiple-defaults) with a fixed dedupe rule and an observable reason instead of silently keeping the first declaration. All v1.8 changes are additive to the wire contract; legacy records keep their old shape and stay visible. Alpha-freeze convergence (2026-12-14): external wire $refs now point to the canonical SSOT rvbench-worker-core/crates/worker-contract/openapi.json (1.5.0), /healthz reports protocol_version() = 1.5.0, and the 8 live routes (/jobs/{id}/{result,attempts,report,logs,replay}, /compare, /mcp, /claim) are documented."
   },
   "security": [],
   "tags": [
@@ -23,17 +23,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": []
@@ -49,17 +49,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -68,7 +68,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobRequest"
               }
             }
           }
@@ -83,17 +83,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": []
@@ -149,17 +149,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -192,17 +192,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -228,17 +228,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": []
@@ -278,7 +278,7 @@
             "in": "path",
             "required": true,
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/RuntimeName"
             }
           }
         ],
@@ -312,17 +312,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -331,7 +331,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerRegistration"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerRegistration"
               }
             }
           }
@@ -347,28 +347,28 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Assignment"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Assignment"
                 }
               }
             }
           },
+          "204": {
+            "description": "No available compatible job"
+          },
           "400": {
             "description": "Invalid request"
-          },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
           },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
           },
-          "204": {
-            "description": "No available compatible job"
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -377,7 +377,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ClaimRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ClaimRequest"
               }
             }
           }
@@ -394,17 +394,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -413,7 +413,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Ack"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Ack"
               }
             }
           }
@@ -440,17 +440,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -459,7 +459,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobEvent"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobEvent"
               }
             }
           }
@@ -486,17 +486,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -505,7 +505,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Ack"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Ack"
               }
             }
           }
@@ -532,17 +532,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": [],
@@ -568,17 +568,17 @@
           "400": {
             "description": "Invalid request"
           },
-          "409": {
-            "description": "Identity, idempotency or lease conflict"
-          },
-          "503": {
-            "description": "Unavailable or backpressure"
-          },
           "404": {
             "description": "Unknown resource"
           },
+          "409": {
+            "description": "Identity, idempotency or lease conflict"
+          },
           "429": {
             "description": "Queue full"
+          },
+          "503": {
+            "description": "Unavailable or backpressure"
           }
         },
         "security": []
@@ -618,7 +618,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ObservationSummary"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ObservationSummary"
                 }
               }
             }
@@ -642,7 +642,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ResultsPage"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ResultsPage"
                 }
               }
             }
@@ -660,7 +660,7 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
             }
           },
           {
@@ -668,7 +668,7 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobKind"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobKind"
             }
           },
           {
@@ -676,7 +676,7 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobState"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobState"
             }
           },
           {
@@ -740,7 +740,7 @@
                 "schema": {
                   "oneOf": [
                     {
-                      "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/LeaderboardPage"
+                      "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/LeaderboardPage"
                     },
                     {
                       "$ref": "#/components/schemas/RuntimeLeaderboardPage"
@@ -763,7 +763,7 @@
             "in": "query",
             "required": false,
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
             }
           },
           {
@@ -813,7 +813,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/DiscoveryTarget"
+                    "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/DiscoveryTarget"
                   }
                 }
               }
@@ -838,7 +838,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/MetricRange"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/MetricRange"
                 }
               }
             }
@@ -933,7 +933,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthConfigView"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthConfigView"
                 }
               }
             }
@@ -980,7 +980,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -990,7 +990,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1042,7 +1042,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1052,7 +1052,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1071,7 +1071,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/TokenExchangeRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/TokenExchangeRequest"
               }
             }
           }
@@ -1082,7 +1082,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/TokenExchangeResponse"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/TokenExchangeResponse"
                 }
               }
             }
@@ -1092,7 +1092,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1102,7 +1102,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1112,7 +1112,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1158,7 +1158,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1193,7 +1193,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1213,7 +1213,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1223,7 +1223,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1270,7 +1270,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1327,7 +1327,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1378,7 +1378,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1388,7 +1388,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1398,7 +1398,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1430,7 +1430,7 @@
             "name": "action",
             "in": "query",
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuditAction"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuditAction"
             }
           },
           {
@@ -1466,7 +1466,7 @@
                     "items": {
                       "type": "array",
                       "items": {
-                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuditEntry"
+                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuditEntry"
                       }
                     }
                   }
@@ -1489,7 +1489,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1499,7 +1499,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1543,7 +1543,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1563,7 +1563,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1573,7 +1573,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1628,7 +1628,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1679,7 +1679,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1689,7 +1689,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1724,7 +1724,7 @@
             "in": "query",
             "description": "按角色过滤",
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Role"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Role"
             }
           },
           {
@@ -1791,7 +1791,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1801,7 +1801,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1859,7 +1859,7 @@
                       "type": "array",
                       "uniqueItems": true,
                       "items": {
-                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Role"
+                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Role"
                       },
                       "description": "变更后的完整角色集"
                     }
@@ -1873,7 +1873,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1893,7 +1893,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1903,7 +1903,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1913,7 +1913,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1923,7 +1923,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1949,7 +1949,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/CreateWorkerRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/CreateWorkerRequest"
               }
             }
           }
@@ -1970,7 +1970,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -1990,7 +1990,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2000,7 +2000,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2010,7 +2010,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2033,7 +2033,7 @@
             "name": "visibility",
             "in": "query",
             "schema": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerVisibility"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerVisibility"
             }
           },
           {
@@ -2084,7 +2084,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2141,7 +2141,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2151,7 +2151,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2189,7 +2189,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2199,7 +2199,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2209,7 +2209,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2246,7 +2246,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerToken"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerToken"
                 }
               }
             }
@@ -2266,7 +2266,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2276,7 +2276,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2286,7 +2286,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2320,7 +2320,7 @@
                     "items": {
                       "type": "array",
                       "items": {
-                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ClaimView"
+                        "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ClaimView"
                       }
                     }
                   }
@@ -2343,7 +2343,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2358,7 +2358,7 @@
           "in": "path",
           "required": true,
           "schema": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ClaimCode"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ClaimCode"
           }
         }
       ],
@@ -2379,7 +2379,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ApproveClaimRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ApproveClaimRequest"
               }
             }
           }
@@ -2410,7 +2410,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2420,7 +2420,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2430,7 +2430,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2440,7 +2440,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2455,7 +2455,7 @@
           "in": "path",
           "required": true,
           "schema": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/ClaimCode"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/ClaimCode"
           }
         }
       ],
@@ -2489,7 +2489,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2499,7 +2499,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2509,7 +2509,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2528,7 +2528,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerClaimRequest"
+                "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerClaimRequest"
               }
             }
           }
@@ -2539,7 +2539,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerClaimChallenge"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerClaimChallenge"
                 }
               }
             }
@@ -2549,7 +2549,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2559,7 +2559,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2569,7 +2569,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2594,22 +2594,22 @@
         "summary": "worker 轮询认领结果",
         "security": [],
         "responses": {
-          "202": {
-            "description": "仍待确认",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerClaimPoll"
-                }
-              }
-            }
-          },
           "200": {
             "description": "已批准，token 只在此响应出现一次",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerClaimPoll"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerClaimPoll"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "仍待确认",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerClaimPoll"
                 }
               }
             }
@@ -2619,7 +2619,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerClaimPoll"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerClaimPoll"
                 }
               }
             }
@@ -2629,7 +2629,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2700,7 +2700,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2761,7 +2761,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2811,7 +2811,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2872,7 +2872,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2922,7 +2922,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
                 }
               }
             }
@@ -2932,7 +2932,635 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/AuthError"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/result": {
+      "get": {
+        "operationId": "getManagerJobResult",
+        "summary": "L1 immutable evidence (result.json) for a job",
+        "description": "Returns the stored L1 rvbench-result/1.0 document (or projects one from the authoritative JobRecord during migration). Supports ?attempt_id= to query a historical attempt without overwriting history.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "attempt_id",
+            "in": "query",
+            "description": "Optional attempt UUID; omit to retrieve the latest attempt.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "L1 rvbench-result/1.0 JSON document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "已登录但缺权限或资源归属不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job or requested attempt_id not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/attempts": {
+      "get": {
+        "operationId": "listManagerJobAttempts",
+        "summary": "All attempt summaries recorded for a logical job",
+        "description": "Lists every attempt recorded for the job in sequence without overwriting prior attempts.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Attempt summary list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAttemptsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "已登录但缺权限或资源归属不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/report": {
+      "get": {
+        "operationId": "getManagerJobReport",
+        "summary": "L2 structured analysis report (report.json)",
+        "description": "Returns the L2 rvbench-report/1.0 structured analysis report. Hidden cases (attributes.hidden_case=true) are always redacted regardless of ?redacted=false.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "redacted",
+            "in": "query",
+            "description": "Request additional redaction on public jobs; never disables redaction for hidden cases.",
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "L2 rvbench-report/1.0 JSON document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "已登录但缺权限或资源归属不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job or L2 report not yet ingested",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/logs": {
+      "get": {
+        "operationId": "getManagerJobLogs",
+        "summary": "L3 paginated stage logs (stdout/stderr/combined)",
+        "description": "Returns paginated raw stage logs. Hidden cases always return 403 Forbidden (even for admins).",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "stage",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "build",
+                "smoke",
+                "measure",
+                "observe"
+              ]
+            }
+          },
+          {
+            "name": "stream",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "stdout",
+                "stderr",
+                "combined"
+              ]
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 4,
+              "maximum": 262144,
+              "default": 16384
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated stage log chunk",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid stage or stream",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden or hidden case logs withheld",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job or stage logs unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}/replay": {
+      "post": {
+        "operationId": "replayManagerJob",
+        "summary": "Replay an existing job (exact / latest_runtime / cross_board)",
+        "description": "Submits a new job with lineage attributes (replayed_from, replay_mode). Mode exact pins original board_id/runtime and fails with 409 environment_drifted when no matching worker is online.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Replay job submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplayResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid replay mode or parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "已登录但缺权限或资源归属不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown source job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "environment_drifted: original board/runtime unavailable for exact replay",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Queue full",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/compare": {
+      "get": {
+        "operationId": "compareManagerJobs",
+        "summary": "Derived comparison between two jobs with hardware-context comparability check",
+        "description": "Compares base and target jobs across op/shape/dtype/board/runtime/hw_spec/hw_privilege/hw_roi_gated. Returns comparable=false together with the differences list when contexts diverge.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "base",
+            "in": "query",
+            "required": true,
+            "description": "Base job ID",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "target",
+            "in": "query",
+            "required": true,
+            "description": "Target job ID",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Comparison summary and comparability diagnostics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompareResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing or invalid query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "未登录或会话失效（Enforce 鉴权模式）",
+            "headers": {
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "Bearer"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "已登录但缺权限或资源归属不匹配",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown base or target job",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "post": {
+        "operationId": "mcpRpc",
+        "summary": "MCP Streamable HTTP JSON-RPC 2.0 endpoint",
+        "description": "Implements MCP Streamable HTTP (protocol 2025-06-18) supporting initialize, ping, tools/list, and tools/call with JSON responses (no SSE). Notifications without id return 202 Accepted; disallowed Origin headers return 403.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "JSON-RPC 2.0 result or error object",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "JSON-RPC notification accepted (no response body)"
+          },
+          "403": {
+            "description": "Origin not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/AuthError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "mcpNoSse",
+        "summary": "MCP SSE stream not offered",
+        "description": "Streamable HTTP server-push SSE is not implemented by this manager; always returns 405 Method Not Allowed.",
+        "security": [],
+        "responses": {
+          "405": {
+            "description": "Method Not Allowed (SSE not supported)"
+          }
+        }
+      }
+    },
+    "/claim": {
+      "get": {
+        "operationId": "workerClaimPage",
+        "summary": "Worker device-flow claim confirmation HTML page",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "HTML claim confirmation page",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -3021,7 +3649,7 @@
                 "type": "array",
                 "uniqueItems": true,
                 "items": {
-                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Role"
+                  "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Role"
                 }
               },
               "created_at": {
@@ -3236,7 +3864,7 @@
             "type": "array",
             "uniqueItems": true,
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Role"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Role"
             }
           },
           "first_seen": {
@@ -3440,7 +4068,7 @@
             "type": "array",
             "uniqueItems": true,
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/Role"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/Role"
             }
           },
           "permissions": {
@@ -3530,14 +4158,14 @@
             "type": "string"
           },
           "backend": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
           },
           "runtime": {
             "type": "string",
             "description": "runtime id 展示值（ResultEntry.runtime.id）；无 runtime 归属的历史记录为 em dash（—），不伪造默认值。"
           },
           "state": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobState"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobState"
           },
           "at": {
             "type": "integer",
@@ -3562,7 +4190,7 @@
         ],
         "properties": {
           "backend": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
           },
           "known": {
             "type": "boolean",
@@ -3659,7 +4287,7 @@
             "description": "runtime 展示名：known=true 为原值，否则「<值>（未知运行时）」。"
           },
           "backend": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
           },
           "known": {
             "type": "boolean",
@@ -3690,7 +4318,7 @@
           "kinds": {
             "type": "array",
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobKind"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobKind"
             },
             "description": "该 runtime 下可跑的 kind 并集。"
           },
@@ -3869,7 +4497,7 @@
             "$ref": "#/components/schemas/WorkerOwner"
           },
           "visibility": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerVisibility"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerVisibility"
           },
           "status": {
             "type": "string",
@@ -3913,7 +4541,7 @@
             "$ref": "#/components/schemas/WorkerRecord"
           },
           "token": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/WorkerToken"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/WorkerToken"
           }
         }
       },
@@ -3949,7 +4577,7 @@
         ],
         "properties": {
           "id": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/RuntimeName"
           },
           "versions": {
             "type": "array",
@@ -3962,7 +4590,7 @@
           "source_kinds": {
             "type": "array",
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/SourceKind"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/SourceKind"
             },
             "description": "并集。"
           },
@@ -3983,7 +4611,7 @@
           "kinds": {
             "type": "array",
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/JobKind"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobKind"
             },
             "description": "并集；runtime 未声明 kinds 时取 worker 的 kinds。"
           },
@@ -4049,7 +4677,7 @@
             "type": "string"
           },
           "runtime_id": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RuntimeName"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/RuntimeName"
           },
           "kind": {
             "type": "string",
@@ -4146,7 +4774,7 @@
             "description": "{workload}|{runtime.id}|{观测版本}；无观测版本时为 *。version 是精确桶身份，不同实现版本不混桶。"
           },
           "backend": {
-            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/BackendId"
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
           },
           "runtime": {
             "$ref": "#/components/schemas/RuntimeStamp",
@@ -4163,9 +4791,164 @@
           "entries": {
             "type": "array",
             "items": {
-              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench/main/contracts/openapi.json#/components/schemas/RankedResult"
+              "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/RankedResult"
             },
             "description": "组内按 median_ms 升序重新排名；entry.job 也带 runtime 戳。"
+          }
+        }
+      },
+      "JobAttemptsResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "job_id",
+          "count",
+          "attempts"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        }
+      },
+      "ReplayRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "latest_runtime",
+              "cross_board"
+            ],
+            "default": "exact"
+          },
+          "backend": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/BackendId"
+          },
+          "runtime": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/RuntimeRef"
+          }
+        }
+      },
+      "ReplayResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "job_id",
+          "state",
+          "replayed_from",
+          "mode"
+        ],
+        "properties": {
+          "job_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "https://raw.githubusercontent.com/rvbench/rvbench-worker-core/main/crates/worker-contract/openapi.json#/components/schemas/JobState"
+          },
+          "replayed_from": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "exact",
+              "latest_runtime",
+              "cross_board"
+            ]
+          }
+        }
+      },
+      "CompareResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "base",
+          "target",
+          "comparable",
+          "differences",
+          "context",
+          "median_delta_ms",
+          "speedup_ratio",
+          "ipc_delta",
+          "l1d_miss_rate_delta",
+          "stability_transition"
+        ],
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          },
+          "comparable": {
+            "type": "boolean"
+          },
+          "differences": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "context": {
+            "type": "object",
+            "required": [
+              "base",
+              "target"
+            ],
+            "properties": {
+              "base": {
+                "type": "object",
+                "additionalProperties": true
+              },
+              "target": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          "median_delta_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "speedup_ratio": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ipc_delta": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "l1d_miss_rate_delta": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "stability_transition": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }
