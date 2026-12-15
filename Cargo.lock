@@ -1538,7 +1538,7 @@ dependencies = [
 [[package]]
 name = "rvbench-worker-contract"
 version = "0.1.0"
-source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=a459343e9c5a9ffaf59a7cce05e002fb041e771b#a459343e9c5a9ffaf59a7cce05e002fb041e771b"
+source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=ea4185e34b24c4299ce447d138435ed8a179d7f9#ea4185e34b24c4299ce447d138435ed8a179d7f9"
 dependencies = [
  "anyhow",
  "axum",
@@ -1557,7 +1557,7 @@ dependencies = [
 [[package]]
 name = "rvbench-worker-webui"
 version = "0.1.0"
-source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=a459343e9c5a9ffaf59a7cce05e002fb041e771b#a459343e9c5a9ffaf59a7cce05e002fb041e771b"
+source = "git+https://github.com/rvbench/rvbench-worker-core.git?rev=ea4185e34b24c4299ce447d138435ed8a179d7f9#ea4185e34b24c4299ce447d138435ed8a179d7f9"
 dependencies = [
  "axum",
 ]
