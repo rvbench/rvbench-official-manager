@@ -411,7 +411,7 @@ mod tests {
             "direct_active": 0,
             "ready": true,
             "environment": {},
-            "protocol_version": "1.0.0",
+            "protocol_version": "v0.1.0-alpha.0",
             "runtimes": runtimes,
             "slots": slots,
         }))
@@ -456,7 +456,7 @@ mod tests {
             "direct_active": 0,
             "ready": true,
             "environment": {"ops": ["add"], "dtypes": ["float32"]},
-            "protocol_version": "1.0.0",
+            "protocol_version": "v0.1.0-alpha.0",
         }))
         .unwrap();
         let items = catalog([&a, &b, &legacy].into_iter());
@@ -494,7 +494,7 @@ mod tests {
             "direct_active": 0,
             "ready": true,
             "environment": {"runtimes": [runtime("llvm", "1.0.0")]},
-            "protocol_version": "1.0.0",
+            "protocol_version": "v0.1.0-alpha.0",
         }))
         .unwrap();
         let items = catalog([&mirror].into_iter());

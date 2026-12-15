@@ -18,7 +18,7 @@ fn registration() -> WorkerRegistration {
             "ops": ["add", "softmax"], "dtypes": ["float32", "float16"],
             "limits": {"max_source_bytes": 1048576}, "ready": true
         }],
-        "protocol_version": "1.0.0"
+        "protocol_version": "v0.1.0-alpha.0"
     }))
     .unwrap()
 }

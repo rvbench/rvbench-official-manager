@@ -85,7 +85,7 @@ fn registration(worker_id: &str) -> Value {
         "backend": "k3", "kinds": ["correctness"], "delivery": "pull",
         "url": "http://127.0.0.1:18801", "capacity": 1, "direct_active": 0,
         "ready": true, "environment": {"ops": ["add"], "dtypes": ["float32"]},
-        "protocol_version": "1.0.0",
+        "protocol_version": "v0.1.0-alpha.0",
         "runtimes": [{
             "id": "triton", "version": "0.3.0",
             "source_kinds": ["python", "triton"],

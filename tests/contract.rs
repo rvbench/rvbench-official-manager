@@ -7,7 +7,7 @@ fn request() -> JobRequest {
 /// 契约 1.5.0：可调度的 worker 必须声明 `runtimes[]`（没有隐式默认 runtime）；
 /// 这里声明与 `EXAMPLE_JOB`（backend k3 / runtime triton / op add / float32）匹配的一份。
 fn registration() -> WorkerRegistration {
-    serde_json::from_value(json!({"worker_id":"test","board_id":"board","instance_id":id(),"backend":"k3","kinds":["func","correctness"],"delivery":"pull","url":"http://127.0.0.1:18801","capacity":1,"direct_active":0,"ready":true,"environment":{"ops":["add","abs"],"dtypes":["float32"]},"protocol_version":"1.0.0","runtimes":[{"id":"triton","version":"0.3.0","source_kinds":["python","triton"],"entry":{"symbol":"candidate","abi":"python"},"ops":["add","abs"],"dtypes":["float32"],"ready":true}]})).unwrap()
+    serde_json::from_value(json!({"worker_id":"test","board_id":"board","instance_id":id(),"backend":"k3","kinds":["func","correctness"],"delivery":"pull","url":"http://127.0.0.1:18801","capacity":1,"direct_active":0,"ready":true,"environment":{"ops":["add","abs"],"dtypes":["float32"]},"protocol_version":"v0.1.0-alpha.0","runtimes":[{"id":"triton","version":"0.3.0","source_kinds":["python","triton"],"entry":{"symbol":"candidate","abi":"python"},"ops":["add","abs"],"dtypes":["float32"],"ready":true}]})).unwrap()
 }
 /// One runtime declaration on the target runtime-id axis (PLAN §9.2 C4).
 fn runtime(id: &str, ready: bool, dtypes: &[&str], source_kinds: &[&str]) -> Value {
@@ -322,6 +322,38 @@ async fn healthz_reports_contract_protocol_version() {
         body["protocol_version"],
         rvbench_protocol::protocol_version()
     );
-    assert_eq!(body["protocol_version"], "1.5.0");
+    assert_eq!(body["protocol_version"], "v0.1.0-alpha.0");
     task.abort();
+}
+
+#[tokio::test]
+async fn register_accepts_only_v0_1_0_alpha_0_and_rejects_legacy_versions() {
+    let temp = tempfile::tempdir().unwrap();
+    let m = Manager::open(Config {
+        victoriametrics: None,
+        auth: None,
+        worker_tokens: Vec::new(),
+        listen: "127.0.0.1:0".into(),
+        data_dir: temp.path().into(),
+    })
+    .await
+    .unwrap();
+    let mut ok_raw = serde_json::to_value(registration()).unwrap();
+    ok_raw["worker_id"] = json!("worker-v010");
+    ok_raw["instance_id"] = json!(id());
+    ok_raw["protocol_version"] = json!("v0.1.0-alpha.0");
+    let reg: WorkerRegistration = decode("WorkerRegistration", ok_raw).unwrap();
+    assert_eq!(reg.protocol_version.as_str(), "v0.1.0-alpha.0");
+    m.register(reg).await.unwrap();
+
+    for legacy in ["1.0.0", "1.5.0", "0.1.0-alpha.0"] {
+        let mut bad_raw = serde_json::to_value(registration()).unwrap();
+        bad_raw["worker_id"] = json!("worker-legacy");
+        bad_raw["instance_id"] = json!(id());
+        bad_raw["protocol_version"] = json!(legacy);
+        assert!(
+            decode::<WorkerRegistration>("WorkerRegistration", bad_raw).is_err(),
+            "WorkerRegistration must reject legacy protocol_version={legacy}"
+        );
+    }
 }

@@ -881,7 +881,7 @@ mod tests {
             "direct_active": 0,
             "ready": ready,
             "environment": environment,
-            "protocol_version": "1.0.0"
+            "protocol_version": "v0.1.0-alpha.0"
         }))
         .unwrap();
         ObservedWorker {

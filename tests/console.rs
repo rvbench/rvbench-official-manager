@@ -106,7 +106,7 @@ fn registration(worker_id: &str, backend: &str) -> Value {
         "backend": backend, "kinds": ["correctness"], "delivery": "pull",
         "url": "http://127.0.0.1:18801", "capacity": 1, "direct_active": 0,
         "ready": true, "environment": {"ops": ["add"], "dtypes": ["float32"]},
-        "protocol_version": "1.0.0"
+        "protocol_version": "v0.1.0-alpha.0"
     })
 }
 /// Create a private worker record as `owner` and register the machine with the
