@@ -129,11 +129,13 @@ pub async fn bootstrap(
 ) -> Result<Response, AuthError> {
     let principal = require_login(&m, &headers).await?;
     let global = global_blocks(&m).await?;
-    let tag = etag_for(&principal.sub, &global);
+    let body = bootstrap_body(&principal, &global);
+    // ETag 必须覆盖 per-user 的 me 块（角色/权限），否则角色变更后在 global 缓存
+    // 不变的窗口内（空闲集群甚至更久）客户端会一直收到 304 与陈旧权限。
+    let tag = etag_for(&format!("{}\0{}", principal.sub, body["me"]), &global);
     if etag_matches(&headers, &tag) {
         return Ok(([(header::ETAG, tag)], StatusCode::NOT_MODIFIED).into_response());
     }
-    let body = bootstrap_body(&principal, &global);
     Ok(([(header::ETAG, tag)], Json(body)).into_response())
 }
 
@@ -165,8 +167,9 @@ fn me_view(p: &Principal) -> Value {
     })
 }
 
-/// Weak ETag over the caller's sub plus the serialized global part, so a hit is
-/// per-user even though the cached blocks are shared (first 16 hex chars).
+/// Weak ETag over the caller scope (sub + serialized `me`) plus the serialized
+/// global part, so a hit is per-user and invalidated by role changes even while
+/// the cached blocks are shared (first 16 hex chars).
 fn etag_for(sub: &str, global: &Value) -> String {
     let mut hasher = Sha256::new();
     hasher.update(sub.as_bytes());

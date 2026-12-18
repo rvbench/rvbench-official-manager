@@ -241,6 +241,40 @@ async fn bootstrap_shape_and_etag() {
     );
     let other: Value = r.json().await.unwrap();
     assert_eq!(other["me"]["sub"], "github:1");
+
+    // A role change must invalidate bob's ETag even while the shared global blocks
+    // are still cached: otherwise the console keeps serving the stale permissions.
+    let root = login(&c, &base, "root").await;
+    let r = c
+        .patch(format!("{base}/auth/users/github:2/roles"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&root))
+        .json(&json!({"grant": ["viewer"], "revoke": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = c
+        .get(format!("{base}/console/bootstrap"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&bob))
+        .header("if-none-match", etag.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        200,
+        "role change must invalidate the per-user ETag"
+    );
+    let updated: Value = r.json().await.unwrap();
+    assert!(
+        updated["me"]["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|role| role == "viewer"),
+        "fresh bootstrap must carry the new role: {}",
+        updated["me"]
+    );
 }
 
 // ---------------------------------------------------------------------------
