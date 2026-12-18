@@ -112,7 +112,7 @@ impl Manager {
                 t.sha256.len() == 64
                     && t.sha256
                         .bytes()
-                        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()),
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
                 "worker_tokens[{}].sha256 must be 64 lowercase hex chars",
                 t.id
             );
@@ -288,8 +288,16 @@ impl Manager {
                         })
                         .send()
                         .await;
-                    if let Err(e) = response {
-                        eprintln!("push {}: {e}", w.worker_id);
+                    match response {
+                        Ok(resp) if !resp.status().is_success() => {
+                            eprintln!(
+                                "push {}: worker returned HTTP {}",
+                                w.worker_id,
+                                resp.status()
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(e) => eprintln!("push {}: {e}", w.worker_id),
                     }
                 }
             }
@@ -677,6 +685,7 @@ impl Manager {
 /// an empty queue is explainable.
 fn supports(worker: &WorkerRegistration, request: &JobRequest) -> bool {
     let accepted = worker_supports_request(worker, request);
+    #[cfg(debug_assertions)]
     if !accepted && let Err(reason) = admit(worker, request) {
         reject_log(worker, request, reason);
     }
@@ -689,8 +698,6 @@ fn reject_log(worker: &WorkerRegistration, request: &JobRequest, reason: RejectR
         worker.worker_id, request.op, request.backend, reason
     );
 }
-#[cfg(not(debug_assertions))]
-fn reject_log(_: &WorkerRegistration, _: &JobRequest, _: RejectReason) {}
 /// `exact` 回放钉住的 board_id（写在 `attributes.board_id`）。
 ///
 /// 只在 `exact` 回放时写入；普通提交没有这个键，调度不受影响。
