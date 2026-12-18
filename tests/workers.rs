@@ -572,7 +572,20 @@ async fn w3_private_workers_serve_only_their_owner() {
         .await
         .unwrap();
     assert_eq!(r.status(), 409, "in-flight assignments block deletion");
-    // Alice cannot drain the org worker... actually it is public, so she can.
+    // Being able to submit to a public worker does not make a foreign user its
+    // owner: draining a shared org worker is admin/owner-only and answers 404 to
+    // everyone else, exactly like a foreign private worker.
+    let r = c
+        .post(format!("{base}/cluster/workers/org-k3/drain"))
+        .header(reqwest::header::AUTHORIZATION, bearer(&bob))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        404,
+        "a foreign user must not drain a public worker"
+    );
     // A foreign PRIVATE worker drain → 404.
     let r = c
         .post(format!("{base}/cluster/workers/alice-k3/drain"))

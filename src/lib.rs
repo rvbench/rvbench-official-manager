@@ -1150,14 +1150,16 @@ async fn drain(
     principal: Option<Extension<Principal>>,
 ) -> Result<Json<Value>, ApiError> {
     // owner (worker:manage:self), admin (worker:manage:all), or the worker itself;
-    // a foreign private worker drains into 404 (design §2).
+    // a foreign private worker drains into 404 (design §2). Public workers stay
+    // manageable only by their org owner (admin) or the worker itself: being able
+    // to submit to a shared worker does not grant the right to drain it.
     if let Some(Extension(p)) = &principal {
         let allowed = p.is_admin
             || p.sub == format!("worker:{id}")
             || m.auth
                 .workers
                 .get(&id)
-                .is_none_or(|r| r.owner_sub == p.sub || r.is_public());
+                .is_some_and(|r| r.owner_sub == p.sub);
         if !allowed {
             return Err(ApiError::missing());
         }
