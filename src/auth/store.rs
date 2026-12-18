@@ -224,8 +224,9 @@ pub fn tombstone_principal(
          WHERE sub=?3",
         params![login, now, sub],
     )?;
+    // 撤销会话的同时清掉 provider_token：注销后库里不应继续保留第三方 OAuth 明文凭据。
     c.execute(
-        "UPDATE sessions SET revoked_at=?1 WHERE sub=?2 AND revoked_at IS NULL",
+        "UPDATE sessions SET revoked_at=COALESCE(revoked_at, ?1), provider_token=NULL WHERE sub=?2",
         params![now, sub],
     )?;
     cache_delete(c, sub)?;
@@ -300,7 +301,8 @@ pub fn touch_session(
 }
 pub fn revoke_by_sha(c: &Connection, sha: &str, now: f64) -> Result<bool, AuthError> {
     Ok(c.execute(
-        "UPDATE sessions SET revoked_at=?1 WHERE token_sha256=?2 AND revoked_at IS NULL",
+        "UPDATE sessions SET revoked_at=?1, provider_token=NULL
+         WHERE token_sha256=?2 AND revoked_at IS NULL",
         params![now, sha],
     )? > 0)
 }
