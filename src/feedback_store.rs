@@ -286,6 +286,7 @@ impl FeedbackStore {
             )?;
         }
         for (stage, stream, content) in &feedback.logs {
+            let original_len = content.len() as i64;
             let (body, truncated) = truncate(content, STAGE_LOG_CAP);
             tx.execute(
                 "INSERT OR REPLACE INTO job_stage_logs
@@ -295,7 +296,7 @@ impl FeedbackStore {
                     feedback.attempt_id,
                     stage,
                     stream,
-                    body.len() as i64,
+                    original_len,
                     i64::from(truncated),
                     body,
                 ],

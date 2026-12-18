@@ -23,18 +23,27 @@ use crate::{
     feedback_store::{self, AttemptFeedback, FeedbackStore},
 };
 
-/// `logs/` 下允许的阶段 × 流。顺序即拉取顺序。
-const STAGES: [&str; 4] = ["build", "smoke", "measure", "observe"];
-const STREAMS: [&str; 3] = ["stdout", "stderr", "combined"];
+/// `logs/` 下实际存在的阶段 × 流。worker 端 build 只有一份合并日志
+/// `logs/build.log`（任一 stream 参数都返回同一文件），smoke/measure/observe
+/// 才按 stdout/stderr 分文件；拉取时只请求真实存在的组合，避免重复存三份
+/// build 日志与四次必然 404 的 combined 请求。
+const STAGE_STREAMS: [(&str, &[&str]); 4] = [
+    ("build", &["combined"]),
+    ("smoke", &["stdout", "stderr"]),
+    ("measure", &["stdout", "stderr"]),
+    ("observe", &["stdout", "stderr"]),
+];
 
-/// 单阶段日志的拉取上限（字节）。worker 端 `/logs` 的 limit 上限是 256 KiB。
+/// 单页日志的拉取上限（字节）。worker 端 `/logs` 的 limit 上限是 256 KiB。
 const LOG_PAGE: usize = 256 * 1024;
+/// 单份日志拉取的总上限（build 日志本身 1 MiB 上限 + 截断标记）。
+const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
 
 /// 后台补偿的扫描间隔。
 pub const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 一次 attempt 最多拉多少份日志（4 阶段 × 3 流）。
-const MAX_LOG_FILES: usize = STAGES.len() * STREAMS.len();
+/// 一次 attempt 最多拉多少份日志（build 1 份 + 3 阶段 × 2 流）。
+const MAX_LOG_FILES: usize = 7;
 
 /// 从 worker 拉一次 attempt 的 L1/L2/L3 并落库。
 ///
@@ -62,8 +71,8 @@ pub async fn collect(m: &Arc<Manager>, record: &JobRecord, attempt_seq: i64) -> 
 
     // L3：逐阶段逐流拉。worker 对隐藏用例会 403，此时整个作业的日志都跳过。
     if !feedback_store::is_hidden_record(record) {
-        for stage in STAGES {
-            for stream in STREAMS {
+        for (stage, streams) in STAGE_STREAMS {
+            for stream in streams {
                 if feedback.logs.len() >= MAX_LOG_FILES {
                     break;
                 }
@@ -155,7 +164,11 @@ async fn worker_url(m: &Arc<Manager>, worker_id: &str, instance_id: &str) -> Opt
             let Some(node) = s.workers.get(&worker_id) else {
                 return Ok(None);
             };
-            if node.drained || node.info.instance_id != instance_id || node.info.url.is_empty() {
+            if node.drained
+                || node.info.instance_id != instance_id
+                || node.info.url.is_empty()
+                || rvbench_protocol::seconds() - node.last_seen > 30.0
+            {
                 return Ok(None);
             }
             Ok(Some(node.info.url.clone()))
@@ -175,7 +188,9 @@ async fn fetch_json(m: &Arc<Manager>, base: &str, job_id: &str, kind: &str) -> O
     response.json::<Value>().await.ok()
 }
 
-/// `GET /jobs/{id}/logs?stage=&stream=&offset=0&limit=`；拿不到就返回 `None`。
+/// `GET /jobs/{id}/logs?stage=&stream=&offset=&limit=`；按 `next_offset` 翻页
+/// 直到读完（上限 `MAX_LOG_BYTES`，覆盖 worker 侧 1 MiB 的 build.log 截断产物）。
+/// 拿不到就返回 `None`。
 async fn fetch_log(
     m: &Arc<Manager>,
     base: &str,
@@ -183,20 +198,38 @@ async fn fetch_log(
     stage: &str,
     stream: &str,
 ) -> Option<String> {
-    let url = format!(
-        "{base}/jobs/{job_id}/logs?stage={stage}&stream={stream}&offset=0&limit={LOG_PAGE}"
-    );
-    let response = m.client.get(&url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let mut offset = 0usize;
+    let mut content = String::new();
+    loop {
+        let url = format!(
+            "{base}/jobs/{job_id}/logs?stage={stage}&stream={stream}&offset={offset}&limit={LOG_PAGE}"
+        );
+        let response = m.client.get(&url).send().await.ok()?;
+        if !response.status().is_success() {
+            return if offset == 0 { None } else { Some(content) };
+        }
+        let body: Value = match response.json().await {
+            Ok(body) => body,
+            Err(_) => return if offset == 0 { None } else { Some(content) },
+        };
+        let Some(page) = body.get("content").and_then(Value::as_str) else {
+            return if offset == 0 { None } else { Some(content) };
+        };
+        // 空文件没有投影价值：写一行空串只会让 `/logs` 返回一个 0 字节的假入口。
+        if offset == 0 && page.is_empty() {
+            return None;
+        }
+        content.push_str(page);
+        let next = body
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize);
+        match next {
+            Some(next) if next > offset && content.len() < MAX_LOG_BYTES => offset = next,
+            _ => break,
+        }
     }
-    let body = response.json::<Value>().await.ok()?;
-    let content = body.get("content")?.as_str()?.to_string();
-    // 空文件没有投影价值：写一行空串只会让 `/logs` 返回一个 0 字节的假入口。
-    if content.is_empty() {
-        return None;
-    }
-    Some(content)
+    (!content.is_empty()).then_some(content)
 }
 
 /// worker 的 `result.json` 里有 Manager 现算不出来的口径字段，回填到投影上。
